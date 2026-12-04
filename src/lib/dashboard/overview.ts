@@ -178,6 +178,11 @@ export async function loadOverview(
   days: OverviewRange,
   timeZone: string,
 ): Promise<DashboardOverview> {
+  const { isPreviewMode } = await import('@/lib/supabase/env')
+  if (isPreviewMode()) {
+    const { buildPreviewOverview } = await import('./preview-data')
+    return buildPreviewOverview(days, timeZone)
+  }
   const { data, error } = await db.rpc('dashboard_overview', { p_days: days, p_tz: timeZone })
   if (error) throw error
   return data as DashboardOverview

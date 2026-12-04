@@ -1276,7 +1276,10 @@
         "languageLabel": "언어",
         "select": "템플릿 선택…",
         "unknown": "{name} ({lang}) — 승인 목록에 없음",
-        "unknownLang": "알 수 없음"
+        "unknownLang": "알 수 없음",
+        "variableLabel": "변수 ({name})",
+        "variablePlaceholder": "이 변수의 값을 입력하세요",
+        "bodyPreviewLabel": "템플릿 미리보기"
       },
       "branches": {
         "yes": "예",

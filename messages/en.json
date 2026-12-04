@@ -1276,7 +1276,10 @@
         "languageLabel": "Language",
         "select": "Select a template…",
         "unknown": "{name} ({lang}) — not in approved list",
-        "unknownLang": "unknown"
+        "unknownLang": "unknown",
+        "variableLabel": "Variable ({name})",
+        "variablePlaceholder": "Enter value for this variable",
+        "bodyPreviewLabel": "Template preview"
       },
       "branches": {
         "yes": "Yes",

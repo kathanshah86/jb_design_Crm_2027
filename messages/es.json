@@ -1276,7 +1276,10 @@
         "languageLabel": "Idioma",
         "select": "Selecciona una plantilla…",
         "unknown": "{name} ({lang}): no está en la lista de aprobadas",
-        "unknownLang": "desconocido"
+        "unknownLang": "desconocido",
+        "variableLabel": "Variable ({name})",
+        "variablePlaceholder": "Ingresa un valor para esta variable",
+        "bodyPreviewLabel": "Vista previa de la plantilla"
       },
       "branches": {
         "yes": "Sí",

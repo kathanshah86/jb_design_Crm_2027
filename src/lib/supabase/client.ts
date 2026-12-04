@@ -1,5 +1,7 @@
 import { createBrowserClient } from '@supabase/ssr'
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { getSupabasePublicEnv, isPreviewMode } from './env'
+import { createPreviewSupabaseClient } from './preview-client'
 
 // Singleton instance — one client shared across the whole browser session.
 // Creating multiple clients causes auth-lock contention ("Lock was released
@@ -9,10 +11,13 @@ let browserClient: SupabaseClient | undefined
 export function createClient() {
   if (browserClient) return browserClient
 
-  browserClient = createBrowserClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-  )
+  if (isPreviewMode()) {
+    browserClient = createPreviewSupabaseClient()
+    return browserClient
+  }
+
+  const { url, anonKey } = getSupabasePublicEnv()
+  browserClient = createBrowserClient(url, anonKey)
 
   return browserClient
 }

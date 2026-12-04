@@ -2,6 +2,8 @@
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { isPreviewMode } from "@/lib/supabase/env";
+import { buildPreviewPipelinesData } from "@/lib/dashboard/preview-data";
 import type { Pipeline, PipelineStage, Deal } from "@/types";
 import { PipelineBoard } from "@/components/pipelines/pipeline-board";
 import { PipelineSettings } from "@/components/pipelines/pipeline-settings";
@@ -77,6 +79,7 @@ export default function PipelinesPage() {
   const seedAttempted = useRef(false);
 
   const loadPipelines = useCallback(async () => {
+    if (isPreviewMode()) return buildPreviewPipelinesData().pipelines;
     const { data, error } = await supabase
       .from("pipelines")
       .select("*")
@@ -90,6 +93,11 @@ export default function PipelinesPage() {
 
   const loadStages = useCallback(
     async (pipelineId: string) => {
+      if (isPreviewMode()) {
+        return buildPreviewPipelinesData().stages.filter(
+          (s) => s.pipeline_id === pipelineId,
+        );
+      }
       const { data } = await supabase
         .from("pipeline_stages")
         .select("*")
@@ -102,6 +110,11 @@ export default function PipelinesPage() {
 
   const loadDeals = useCallback(
     async (pipelineId: string) => {
+      if (isPreviewMode()) {
+        return buildPreviewPipelinesData().deals.filter(
+          (d) => d.pipeline_id === pipelineId,
+        );
+      }
       const { data } = await supabase
         .from("deals")
         .select("*, contact:contacts(*), assignee:profiles!deals_assigned_to_fkey(*)")

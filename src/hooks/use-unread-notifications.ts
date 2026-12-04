@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { isPreviewMode } from "@/lib/supabase/env";
 import { useAuth } from "@/hooks/use-auth";
 import {
   notificationsAccountFilter,
@@ -18,7 +19,7 @@ export function useUnreadNotifications(): number {
   const [count, setCount] = useState(0);
 
   useEffect(() => {
-    if (!accountId) return;
+    if (!accountId || isPreviewMode()) return;
     const supabase = createClient();
     let cancelled = false;
 

@@ -8,6 +8,11 @@ const BROADCAST_STATUS_KEYS = new Set(['draft', 'scheduled', 'sending', 'sent', 
 type DB = SupabaseClient
 
 export async function loadActivity(db: DB, limit = 20): Promise<ActivityItem[]> {
+  const { isPreviewMode } = await import('@/lib/supabase/env')
+  if (isPreviewMode()) {
+    const { buildPreviewActivity } = await import('./preview-data')
+    return buildPreviewActivity(limit)
+  }
   const [msgs, contacts, deals, broadcasts, autoLogs] = await Promise.all([
     db
       .from('messages')

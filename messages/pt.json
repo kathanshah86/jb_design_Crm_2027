@@ -1276,7 +1276,10 @@
         "languageLabel": "Idioma",
         "select": "Selecione um modelo…",
         "unknown": "{name} ({lang}) — não está na lista de aprovados",
-        "unknownLang": "desconhecido"
+        "unknownLang": "desconhecido",
+        "variableLabel": "Variável ({name})",
+        "variablePlaceholder": "Digite o valor desta variável",
+        "bodyPreviewLabel": "Prévia do modelo"
       },
       "branches": {
         "yes": "Sim",

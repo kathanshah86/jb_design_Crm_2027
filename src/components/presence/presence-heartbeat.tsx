@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 
 import { createClient } from "@/lib/supabase/client";
+import { isPreviewMode } from "@/lib/supabase/env";
 import { useAuth } from "@/hooks/use-auth";
 import { HEARTBEAT_MS, IDLE_AFTER_MS, type StoredPresence } from "@/lib/presence";
 
@@ -31,7 +32,7 @@ export function PresenceHeartbeat() {
     // window on a fresh signup — authed but profile/account row not yet
     // created — would make touch_presence raise "No account for caller"
     // and log a spurious error. The effect re-runs once accountId lands.
-    if (!accountId) return;
+    if (!accountId || isPreviewMode()) return;
 
     const supabase = createClient();
     let cancelled = false;
@@ -50,19 +51,30 @@ export function PresenceHeartbeat() {
 
     const beat = async () => {
       if (cancelled) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
       // Coalesce bursts: a tab refocus fires visibilitychange AND focus
       // together, so skip a beat within 1s of the last to avoid two RPCs
       // in the same frame. The 30s interval is never affected.
       const t = Date.now();
       if (t - lastBeatAt < 1_000) return;
       lastBeatAt = t;
-      const { error } = await supabase.rpc("touch_presence", {
-        p_status: currentStatus(),
-      });
-      if (error && !cancelled) {
-        // Non-fatal: presence is best-effort. Log once per failure so a
-        // misconfigured RPC is visible without spamming.
-        console.error("[PresenceHeartbeat] touch_presence failed:", error.message);
+      try {
+        const { error } = await supabase.rpc("touch_presence", {
+          p_status: currentStatus(),
+        });
+        if (error && !cancelled) {
+          // Transient browser fetch aborts (tab switch, navigation, sleep)
+          // surface as "TypeError: Load failed" / "Failed to fetch" and resolve
+          // on the next 30s heartbeat; don't trigger the Next.js error overlay.
+          if (/load failed|failed to fetch|networkerror|abort/i.test(error.message)) {
+            return;
+          }
+          // Non-fatal: presence is best-effort. Warn without triggering the
+          // Next.js dev error overlay on a transient RPC failure.
+          console.warn("[PresenceHeartbeat] touch_presence failed:", error.message);
+        }
+      } catch {
+        // Best-effort heartbeat; ignore transient network rejections.
       }
     };
 

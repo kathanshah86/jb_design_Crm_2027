@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { isPreviewMode } from "@/lib/supabase/env";
 import { fetchAllPages } from "@/lib/supabase/paged-query";
 import { applyUnreadChange, type UnreadChange } from "@/lib/inbox/unread-set";
 
@@ -19,6 +20,7 @@ export function useTotalUnread(): number {
   const unreadIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
+    if (isPreviewMode()) return;
     const supabase = createClient();
     let cancelled = false;
 

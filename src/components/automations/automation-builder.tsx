@@ -61,6 +61,7 @@ import {
   blankListPayload,
 } from "@/components/interactive/interactive-builder"
 import { interactivePayloadPreviewText } from "@/lib/whatsapp/interactive"
+import { extractTemplateVariables } from "@/lib/whatsapp/template-validators"
 import { createClient } from "@/lib/supabase/client"
 import {
   childPath,
@@ -576,12 +577,18 @@ function DealPipelineFields({
 function SendTemplateFields({
   templateName,
   language,
+  variables,
   onChange,
   t,
 }: {
   templateName: string
   language: string
-  onChange: (patch: { template_name: string; language: string }) => void
+  variables: Record<string, string>
+  onChange: (patch: {
+    template_name: string
+    language: string
+    variables?: Record<string, string>
+  }) => void
   t: ReturnType<typeof useTranslations>
 }) {
   const { templates } = useResources()
@@ -593,7 +600,7 @@ function SendTemplateFields({
           <Input
             value={templateName}
             onChange={(e) =>
-              onChange({ template_name: e.target.value, language })
+              onChange({ template_name: e.target.value, language, variables })
             }
             className="bg-muted text-foreground"
           />
@@ -602,7 +609,7 @@ function SendTemplateFields({
           <Input
             value={language}
             onChange={(e) =>
-              onChange({ template_name: templateName, language: e.target.value })
+              onChange({ template_name: templateName, language: e.target.value, variables })
             }
             className="bg-muted text-foreground"
           />
@@ -615,36 +622,81 @@ function SendTemplateFields({
   // share a name across languages stay distinct.
   const toValue = (name: string, lang: string) => `${name}::${lang}`
   const current = templateName ? toValue(templateName, language) : ""
-  const hasMatch = templates.some(
-    (t) => toValue(t.name, t.language ?? "en_US") === current,
+  const matchedTemplate = templates.find(
+    (tmpl) => toValue(tmpl.name, tmpl.language ?? "en_US") === current,
   )
+  const hasMatch = Boolean(matchedTemplate)
+  const varKeys = matchedTemplate
+    ? extractTemplateVariables(matchedTemplate.body_text)
+    : []
+
+  const updateVariable = (idx: number, nextValue: string) => {
+    const nextVars: Record<string, string> = {}
+    varKeys.forEach((k, i) => {
+      const storageKey = String(i + 1)
+      nextVars[storageKey] =
+        i === idx ? nextValue : (variables[storageKey] ?? variables[k] ?? "")
+    })
+    onChange({ template_name: templateName, language, variables: nextVars })
+  }
 
   return (
-    <FieldBlock label={t("templates.templateLabel")}>
-      <select
-        value={current}
-        onChange={(e) => {
-          const [name, lang] = e.target.value.split("::")
-          onChange({ template_name: name ?? "", language: lang ?? "" })
-        }}
-        className={SELECT_CLASS}
-      >
-        <option value="">{t("templates.select")}</option>
-        {templates.map((tmpl) => {
-          const lang = tmpl.language ?? "en_US"
-          return (
-            <option key={tmpl.id} value={toValue(tmpl.name, lang)}>
-              {tmpl.name} ({lang})
+    <>
+      <FieldBlock label={t("templates.templateLabel")}>
+        <select
+          value={current}
+          onChange={(e) => {
+            const [name, lang] = e.target.value.split("::")
+            onChange({ template_name: name ?? "", language: lang ?? "", variables: {} })
+          }}
+          className={SELECT_CLASS}
+        >
+          <option value="">{t("templates.select")}</option>
+          {templates.map((tmpl) => {
+            const lang = tmpl.language ?? "en_US"
+            return (
+              <option key={tmpl.id} value={toValue(tmpl.name, lang)}>
+                {tmpl.name} ({lang})
+              </option>
+            )
+          })}
+          {current && !hasMatch && (
+            <option value={current}>
+              {t("templates.unknown", { name: templateName, lang: language || t("templates.unknownLang") })}
             </option>
-          )
-        })}
-        {current && !hasMatch && (
-          <option value={current}>
-            {t("templates.unknown", { name: templateName, lang: language || t("templates.unknownLang") })}
-          </option>
-        )}
-      </select>
-    </FieldBlock>
+          )}
+        </select>
+      </FieldBlock>
+      {matchedTemplate && varKeys.length > 0 && (
+        <div className="space-y-3 rounded-md border border-border bg-muted/40 p-3">
+          <div className="space-y-1">
+            <p className="text-xs font-medium text-muted-foreground">
+              {t("templates.bodyPreviewLabel")}
+            </p>
+            <p className="whitespace-pre-wrap text-xs text-foreground">
+              {matchedTemplate.body_text}
+            </p>
+          </div>
+          {varKeys.map((key, idx) => {
+            const storageKey = String(idx + 1)
+            const val = variables[storageKey] ?? variables[key] ?? ""
+            return (
+              <FieldBlock
+                key={`${key}-${idx}`}
+                label={t("templates.variableLabel", { name: `{{${key}}}` })}
+              >
+                <Input
+                  value={val}
+                  onChange={(e) => updateVariable(idx, e.target.value)}
+                  placeholder={t("templates.variablePlaceholder")}
+                  className="bg-muted text-foreground"
+                />
+              </FieldBlock>
+            )
+          })}
+        </div>
+      )}
+    </>
   )
 }
 
@@ -1453,6 +1505,7 @@ function StepEditor({
         <SendTemplateFields
           templateName={(cfg.template_name as string) ?? ""}
           language={(cfg.language as string) ?? ""}
+          variables={(cfg.variables as Record<string, string> | undefined) ?? {}}
           onChange={(patch) => set(patch)}
           t={t}
         />

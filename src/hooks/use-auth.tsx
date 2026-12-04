@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { isPreviewMode } from "@/lib/supabase/env";
 import type { User } from "@supabase/supabase-js";
 import { DEFAULT_CURRENCY } from "@/lib/currency";
 import {
@@ -154,16 +155,47 @@ interface ProfileRow {
   account_role: string | null;
 }
 
+const PREVIEW_USER = {
+  id: "preview-user",
+  email: "preview@wacrm.local",
+  app_metadata: {},
+  user_metadata: { full_name: "Preview User" },
+  aud: "authenticated",
+  created_at: "2026-01-01T00:00:00.000Z",
+} as User;
+
+const PREVIEW_PROFILE: Profile = {
+  id: "preview-profile",
+  full_name: "Preview User",
+  email: "preview@wacrm.local",
+  avatar_url: null,
+  role: "owner",
+  beta_features: [],
+  account_id: "preview-account",
+  account_role: "owner",
+};
+
+const PREVIEW_ACCOUNT: AccountSummary = {
+  id: "preview-account",
+  name: "wacrm Preview",
+  default_currency: DEFAULT_CURRENCY,
+};
+
 /**
  * AuthProvider — wrap this around the dashboard layout.
  * Makes ONE getSession() call for the whole tree instead of one per
  * component, avoiding internal lock contention in the Supabase client.
  */
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [profile, setProfile] = useState<Profile | null>(null);
-  const [account, setAccount] = useState<AccountSummary | null>(null);
-  const [loading, setLoading] = useState(true);
+  const preview = isPreviewMode();
+  const [user, setUser] = useState<User | null>(preview ? PREVIEW_USER : null);
+  const [profile, setProfile] = useState<Profile | null>(
+    preview ? PREVIEW_PROFILE : null,
+  );
+  const [account, setAccount] = useState<AccountSummary | null>(
+    preview ? PREVIEW_ACCOUNT : null,
+  );
+  const [loading, setLoading] = useState(!preview);
   // Why the account/role couldn't be established, when it couldn't.
   // Null on the happy path.
   const [statusDetail, setStatusDetail] = useState<string | null>(null);
@@ -171,7 +203,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // local cookie read); the profile fetch crosses the network and
   // settles later. Callers that gate on `profile.*` need to know which
   // window they're in — see the type doc above.
-  const [profileLoading, setProfileLoading] = useState(true);
+  const [profileLoading, setProfileLoading] = useState(!preview);
 
   // Tracks the user ID we've successfully initiated/completed fetching
   // a profile for. This prevents redundant re-fetches and toggling
@@ -306,6 +338,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (preview) return;
     const supabase = createClient();
     let mounted = true;
 
@@ -378,21 +411,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearTimeout(safetyTimer);
       subscription.unsubscribe();
     };
-  }, [fetchProfile]);
+  }, [fetchProfile, preview]);
 
   const signOut = useCallback(async () => {
-    const supabase = createClient();
-    await supabase.auth.signOut();
+    if (!preview) {
+      const supabase = createClient();
+      await supabase.auth.signOut();
+    }
     setUser(null);
     setProfile(null);
     setAccount(null);
     window.location.href = "/login";
-  }, []);
+  }, [preview]);
 
   const refreshProfile = useCallback(async () => {
-    if (!user?.id) return;
+    if (preview || !user?.id) return;
     await fetchProfile(user.id);
-  }, [user?.id, fetchProfile]);
+  }, [preview, user?.id, fetchProfile]);
 
   // Derive the role booleans once per profile change rather than on
   // every consumer render. Cheap regardless, but the memo also gives
