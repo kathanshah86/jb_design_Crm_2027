@@ -48,6 +48,10 @@ import { useCan } from '@/hooks/use-can';
 import { GatedButton } from '@/components/ui/gated-button';
 import { DeleteContactDialog } from '@/components/contacts/delete-contact-dialog';
 import { deleteContactApi } from '@/lib/contacts/delete-contact-api';
+import {
+  buildContactFieldEntries,
+  sortCustomFields,
+} from '@/lib/contacts/field-filter';
 
 interface ContactDetailViewProps {
   open: boolean;
@@ -570,6 +574,35 @@ export function ContactDetailView({
                     )}
                     {t('saveChangesBtn')}
                   </Button>
+                  {(() => {
+                    const detailEntries = buildContactFieldEntries(
+                      sortCustomFields(customFields),
+                      customValues,
+                    );
+                    if (detailEntries.length === 0) return null;
+                    return (
+                      <div className="mt-4 pt-4 border-t border-border space-y-2">
+                        <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                          {t('customFields')}
+                        </p>
+                        <div className="grid grid-cols-2 gap-2">
+                          {detailEntries.map((entry) => (
+                            <div
+                              key={entry.fieldId}
+                              className="rounded-md border border-border bg-muted/40 px-2.5 py-1.5"
+                            >
+                              <p className="text-[10px] font-medium text-muted-foreground">
+                                {entry.fieldName}
+                              </p>
+                              <p className="text-xs font-medium text-foreground break-words">
+                                {entry.value}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               </TabsContent>
 

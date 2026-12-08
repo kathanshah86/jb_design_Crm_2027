@@ -547,8 +547,10 @@
       "addContactBtn": "연락처 추가",
       "searchPlaceholder": "이름, 전화번호, 이메일로 검색...",
       "filterByTags": "태그로 필터링",
+      "filterByDetails": "세부 정보로 필터링",
       "clearAll": "모두 지우기",
       "noTagsYet": "아직 태그가 없습니다.",
+      "noDetailsYet": "아직 기록된 세부 정보가 없습니다.",
       "selectedCount": "{count}개 선택됨",
       "clearSelection": "지우기",
       "deleteSelected": "선택 항목 삭제",
@@ -557,6 +559,7 @@
         "phone": "전화번호",
         "email": "이메일",
         "company": "회사",
+        "details": "리드 세부 정보",
         "tags": "태그",
         "createdAt": "생성일"
       },
@@ -582,6 +585,7 @@
       "toastBulkDeleted": "연락처 {count}개가 삭제되었습니다",
       "filterByTag": "{name}(으)로 필터링",
       "removeTagFilter": "{name} 필터 제거",
+      "removeDetailFilter": "{label}: {value} 필터 제거",
       "selectContact": "{name} 선택"
     },
     "form": {

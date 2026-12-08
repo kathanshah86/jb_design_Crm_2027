@@ -42,6 +42,10 @@ import {
 import { decideFallback, resolveFallbackPolicy } from "./fallback";
 import { addContactTagAndDispatch } from "@/lib/contacts/tag-events";
 import { removeContactTag } from "@/lib/contacts/tag-write";
+import {
+  deriveFlowVarKey,
+  syncFlowAnswerToContact,
+} from "./sync-contact-fields";
 import { checkRunTimeout, markRunTimedOut, type RunTimeoutCheck } from "./timeout";
 import {
   type CollectInputNodeConfig,
@@ -68,6 +72,26 @@ import {
 // without a Supabase / Meta mock.
 // ============================================================
 
+export function matchReplyChoice(
+  node: { node_type: string; config: Record<string, unknown> },
+  reply_id: string,
+): { nextNodeKey: string; title: string } | null {
+  if (node.node_type === "send_buttons") {
+    const cfg = node.config as unknown as SendButtonsNodeConfig;
+    const hit = cfg.buttons?.find((b) => b.reply_id === reply_id);
+    return hit ? { nextNodeKey: hit.next_node_key, title: hit.title } : null;
+  }
+  if (node.node_type === "send_list") {
+    const cfg = node.config as unknown as SendListNodeConfig;
+    for (const section of cfg.sections ?? []) {
+      const hit = section.rows?.find((r) => r.reply_id === reply_id);
+      if (hit) return { nextNodeKey: hit.next_node_key, title: hit.title };
+    }
+    return null;
+  }
+  return null;
+}
+
 /**
  * Given a node + the customer's reply_id, return the next_node_key
  * to advance to, or `null` if no option matches.
@@ -76,20 +100,7 @@ export function matchReplyId(
   node: { node_type: string; config: Record<string, unknown> },
   reply_id: string,
 ): string | null {
-  if (node.node_type === "send_buttons") {
-    const cfg = node.config as unknown as SendButtonsNodeConfig;
-    const hit = cfg.buttons?.find((b) => b.reply_id === reply_id);
-    return hit?.next_node_key ?? null;
-  }
-  if (node.node_type === "send_list") {
-    const cfg = node.config as unknown as SendListNodeConfig;
-    for (const section of cfg.sections ?? []) {
-      const hit = section.rows?.find((r) => r.reply_id === reply_id);
-      if (hit) return hit.next_node_key;
-    }
-    return null;
-  }
-  return null;
+  return matchReplyChoice(node, reply_id)?.nextNodeKey ?? null;
 }
 
 /**
@@ -1098,13 +1109,13 @@ async function handleReplyForActiveRun(
   //   2. Text reply on a collect_input node — capture into vars.
   //
   // Everything else falls through to the fallback policy below.
-  let matched: string | null = null;
+  let matchedChoice: { nextNodeKey: string; title: string } | null = null;
   if (
     message.kind === "interactive_reply" &&
     (currentNode.node_type === "send_buttons" ||
       currentNode.node_type === "send_list")
   ) {
-    matched = matchReplyId(currentNode, message.reply_id);
+    matchedChoice = matchReplyChoice(currentNode, message.reply_id);
   } else if (
     message.kind === "text" &&
     currentNode.node_type === "collect_input"
@@ -1121,10 +1132,18 @@ async function handleReplyForActiveRun(
         return lostReplyRace(db, run, currentNode.node_key);
       }
       run.vars = newVars;
-      const [, outcome] = await Promise.all([
+      const [, , outcome] = await Promise.all([
         logEvent(db, run.id, "node_entered", currentNode.node_key, {
           captured_key: cfg.var_key,
           captured_length: captured.length,
+        }),
+        syncFlowAnswerToContact({
+          db,
+          accountId: run.account_id,
+          userId: run.user_id,
+          contactId: run.contact_id,
+          varKey: cfg.var_key,
+          value: captured,
         }),
         advanceFromNodeKey(db, run, cfg.next_node_key, nodes),
       ]);
@@ -1132,15 +1151,38 @@ async function handleReplyForActiveRun(
     }
   }
 
-  if (matched) {
+  if (matchedChoice) {
+    const varKey = deriveFlowVarKey(
+      currentNode.node_key,
+      (currentNode.config as { var_key?: string }).var_key,
+    );
+    const choiceTitle = interpolateVars(matchedChoice.title, run.vars).trim();
+    const newVars = choiceTitle
+      ? { ...run.vars, [varKey]: choiceTitle }
+      : run.vars;
     const [, claimed] = await Promise.all([
       logReply(),
-      claimReplyTransition(db, run, matched),
+      claimReplyTransition(db, run, matchedChoice.nextNodeKey, {
+        vars: newVars,
+      }),
     ]);
     if (!claimed) {
       return lostReplyRace(db, run, currentNode.node_key);
     }
-    const outcome = await advanceFromNodeKey(db, run, matched, nodes);
+    run.vars = newVars;
+    const [, outcome] = await Promise.all([
+      choiceTitle
+        ? syncFlowAnswerToContact({
+            db,
+            accountId: run.account_id,
+            userId: run.user_id,
+            contactId: run.contact_id,
+            varKey,
+            value: choiceTitle,
+          })
+        : Promise.resolve(),
+      advanceFromNodeKey(db, run, matchedChoice.nextNodeKey, nodes),
+    ]);
     return {
       consumed: true,
       flow_run_id: run.id,

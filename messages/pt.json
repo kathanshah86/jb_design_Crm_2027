@@ -547,8 +547,10 @@
       "addContactBtn": "Adicionar contato",
       "searchPlaceholder": "Buscar por nome, telefone ou e-mail...",
       "filterByTags": "Filtrar por tags",
+      "filterByDetails": "Filtrar por detalhes",
       "clearAll": "Limpar tudo",
       "noTagsYet": "Nenhuma tag ainda.",
+      "noDetailsYet": "Nenhum detalhe registrado ainda.",
       "selectedCount": "{count, plural, =1 {# selecionado} other {# selecionados}}",
       "clearSelection": "Limpar",
       "deleteSelected": "Excluir selecionados",
@@ -557,6 +559,7 @@
         "phone": "Telefone",
         "email": "E-mail",
         "company": "Empresa",
+        "details": "Detalhes do lead",
         "tags": "Tags",
         "createdAt": "Criado em"
       },
@@ -582,6 +585,7 @@
       "toastBulkDeleted": "{count, plural, =1 {# contato excluído} other {# contatos excluídos}}",
       "filterByTag": "Filtrar por {name}",
       "removeTagFilter": "Remover o filtro {name}",
+      "removeDetailFilter": "Remover o filtro {label}: {value}",
       "selectContact": "Selecionar {name}"
     },
     "form": {

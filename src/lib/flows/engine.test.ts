@@ -625,4 +625,42 @@ describe("send_buttons / send_list interpolate {{vars.*}} (#553)", () => {
       }),
     );
   });
+
+  it("saves the selected button title into flow_runs.vars when advancing", async () => {
+    h.state.activeRuns = [
+      { ...RUN, current_node_key: "ask_role", vars: { user_name: "Alice" } },
+    ];
+    h.state.nodes = [
+      {
+        flow_id: FLOW.id,
+        node_key: "ask_role",
+        node_type: "send_buttons",
+        config: {
+          text: "Are you a Customer or Vendor?",
+          buttons: [
+            { reply_id: "role_customer", title: "Customer", next_node_key: "done" },
+            { reply_id: "role_vendor", title: "Vendor", next_node_key: "done" },
+          ],
+        },
+      },
+      { flow_id: FLOW.id, node_key: "done", node_type: "end", config: {} },
+    ];
+
+    const result = await dispatch({
+      kind: "interactive_reply",
+      reply_id: "role_customer",
+      reply_title: "Customer",
+      meta_message_id: "m-role",
+    });
+
+    expect(result).toMatchObject({ consumed: true, outcome: "completed" });
+    expect(h.state.updates).toContainEqual(
+      expect.objectContaining({
+        table: "flow_runs",
+        row: expect.objectContaining({
+          vars: { user_name: "Alice", role: "Customer" },
+        }),
+      }),
+    );
+  });
 });

@@ -36,6 +36,8 @@ export interface SendMessageNodeConfig {
 
 export interface SendButtonsNodeConfig {
   text: string;
+  /** Optional key under which to save the selected button title in flow_runs.vars. */
+  var_key?: string;
   /** Optional header / footer lines around the buttons. */
   header_text?: string;
   footer_text?: string;
@@ -52,6 +54,8 @@ export interface SendButtonsNodeConfig {
 
 export interface SendListNodeConfig {
   text: string;
+  /** Optional key under which to save the selected row title in flow_runs.vars. */
+  var_key?: string;
   /** Label of the tap-to-expand button on the message bubble. */
   button_label: string;
   header_text?: string;

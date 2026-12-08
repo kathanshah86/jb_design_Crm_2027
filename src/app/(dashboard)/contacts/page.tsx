@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { toast } from 'sonner';
-import type { Contact, Tag, ContactTag } from '@/types';
+import type { Contact, Tag, ContactTag, CustomField } from '@/types';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -67,11 +67,18 @@ import {
   bulkDeleteContactsApi,
   deleteContactApi,
 } from '@/lib/contacts/delete-contact-api';
+import {
+  buildContactFieldEntries,
+  intersectContactIdSets,
+  sortCustomFields,
+  type ContactFieldEntry,
+} from '@/lib/contacts/field-filter';
 
 const PAGE_SIZE = 25;
 
 interface ContactWithTags extends Contact {
   tags?: Tag[];
+  details?: ContactFieldEntry[];
 }
 
 export default function ContactsPage() {
@@ -89,6 +96,14 @@ export default function ContactsPage() {
   const [totalCount, setTotalCount] = useState(0);
   // Tag filter — contacts shown must have ANY of these tags (OR).
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  // Lead detail / custom field filters — OR within a field, AND across fields.
+  const [customFields, setCustomFields] = useState<CustomField[]>([]);
+  const [fieldFilterOptions, setFieldFilterOptions] = useState<
+    Record<string, string[]>
+  >({});
+  const [selectedFieldFilters, setSelectedFieldFilters] = useState<
+    Record<string, string[]>
+  >({});
 
   // Modals
   const [formOpen, setFormOpen] = useState(false);
@@ -130,6 +145,33 @@ export default function ContactsPage() {
     }
   }, [supabase]);
 
+  const fetchCustomFields = useCallback(async () => {
+    const [fieldsRes, valuesRes] = await Promise.all([
+      supabase.from('custom_fields').select('*'),
+      supabase.from('contact_custom_values').select('custom_field_id, value'),
+    ]);
+    if (fieldsRes.data) {
+      setCustomFields(sortCustomFields(fieldsRes.data as CustomField[]));
+    }
+    if (valuesRes.data) {
+      const optionSets: Record<string, Set<string>> = {};
+      for (const row of valuesRes.data as {
+        custom_field_id: string;
+        value: string | null;
+      }[]) {
+        const trimmed = row.value?.trim();
+        if (!trimmed) continue;
+        optionSets[row.custom_field_id] ??= new Set();
+        optionSets[row.custom_field_id].add(trimmed);
+      }
+      const options: Record<string, string[]> = {};
+      for (const [fieldId, set] of Object.entries(optionSets)) {
+        options[fieldId] = Array.from(set).sort((a, b) => a.localeCompare(b));
+      }
+      setFieldFilterOptions(options);
+    }
+  }, [supabase]);
+
   const fetchContacts = useCallback(async () => {
     const seq = ++fetchSeq.current;
     setLoading(true);
@@ -141,12 +183,81 @@ export default function ContactsPage() {
     const from = page * PAGE_SIZE;
     const to = from + PAGE_SIZE - 1;
     const term = search.trim();
+    const activeFieldFilterEntries = Object.entries(selectedFieldFilters).filter(
+      ([, values]) => values.length > 0,
+    );
 
     let contactRows: Contact[];
     let count: number;
     let countIsExact = true;
 
-    if (selectedTagIds.length > 0) {
+    if (activeFieldFilterEntries.length > 0) {
+      const filterLookups = activeFieldFilterEntries.map(([fieldId, values]) =>
+        supabase
+          .from('contact_custom_values')
+          .select('contact_id')
+          .eq('custom_field_id', fieldId)
+          .in('value', values),
+      );
+      if (selectedTagIds.length > 0) {
+        filterLookups.push(
+          supabase
+            .from('contact_tags')
+            .select('contact_id')
+            .in('tag_id', selectedTagIds),
+        );
+      }
+
+      const filterResults = await Promise.all(filterLookups);
+      if (seq !== fetchSeq.current) return;
+      if (filterResults.some((res) => res.error)) {
+        toast.error(t('toastFailedLoad'));
+        setLoading(false);
+        return;
+      }
+
+      const matchedContactIds = intersectContactIdSets(
+        filterResults.map((res) =>
+          ((res.data ?? []) as { contact_id: string }[]).map(
+            (r) => r.contact_id,
+          ),
+        ),
+      );
+
+      if (matchedContactIds.length === 0) {
+        setTotalCount(0);
+        setContacts([]);
+        setLoading(false);
+        return;
+      }
+
+      let query = supabase
+        .from('contacts')
+        .select('*', { count: 'exact' })
+        .in('id', matchedContactIds)
+        .order('created_at', { ascending: false })
+        .range(from, to);
+
+      const searchFilter = contactSearchFilter(term, { includeEmail: true });
+      if (searchFilter) query = query.or(searchFilter);
+
+      const { data, count: exactCount, error } = await query;
+      if (seq !== fetchSeq.current) return;
+      const pageInRange = error
+        ? pageAfterRangeError(page, PAGE_SIZE, error)
+        : null;
+      if (pageInRange !== null && pageInRange !== page) {
+        setPage(pageInRange);
+        return;
+      }
+      if (error) {
+        toast.error(t('toastFailedLoad'));
+        setLoading(false);
+        return;
+      }
+      contactRows = data ?? [];
+      count = exactCount ?? 0;
+    } else if (selectedTagIds.length > 0) {
       // Tag filter active — resolve it server-side (join + distinct +
       // windowed total count + pagination) so a tag covering many
       // contacts can't silently truncate the result or overflow an IN
@@ -209,12 +320,18 @@ export default function ContactsPage() {
       return;
     }
 
-    // Fetch tags for these contacts
+    // Fetch tags + lead/custom details for these contacts in parallel
     const contactIds = contactRows.map((c) => c.id);
-    const { data: contactTags } = await supabase
-      .from('contact_tags')
-      .select('contact_id, tag_id')
-      .in('contact_id', contactIds);
+    const [{ data: contactTags }, { data: customValueRows }] = await Promise.all([
+      supabase
+        .from('contact_tags')
+        .select('contact_id, tag_id')
+        .in('contact_id', contactIds),
+      supabase
+        .from('contact_custom_values')
+        .select('contact_id, custom_field_id, value')
+        .in('contact_id', contactIds),
+    ]);
     if (seq !== fetchSeq.current) return; // superseded by a newer fetch
 
     const tagsByContact: Record<string, string[]> = {};
@@ -223,16 +340,41 @@ export default function ContactsPage() {
       tagsByContact[ct.contact_id].push(ct.tag_id);
     });
 
+    const valuesByContact: Record<string, Record<string, string>> = {};
+    (
+      (customValueRows ?? []) as {
+        contact_id: string;
+        custom_field_id: string;
+        value: string | null;
+      }[]
+    ).forEach((cv) => {
+      valuesByContact[cv.contact_id] ??= {};
+      if (cv.value) valuesByContact[cv.contact_id][cv.custom_field_id] = cv.value;
+    });
+
     const enriched: ContactWithTags[] = contactRows.map((c) => ({
       ...c,
       tags: (tagsByContact[c.id] ?? [])
         .map((tid) => tagsMap[tid])
         .filter(Boolean),
+      details: buildContactFieldEntries(
+        customFields,
+        valuesByContact[c.id] ?? {},
+      ),
     }));
 
     setContacts(enriched);
     setLoading(false);
-  }, [supabase, page, search, selectedTagIds, tagsMap, t]);
+  }, [
+    supabase,
+    page,
+    search,
+    selectedTagIds,
+    selectedFieldFilters,
+    tagsMap,
+    customFields,
+    t,
+  ]);
 
   // Load-once-on-mount-ish data fetches. Each setter inside runs
   // inside an async promise completion (Supabase await), not
@@ -241,7 +383,9 @@ export default function ContactsPage() {
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchTags();
-  }, [fetchTags]);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    fetchCustomFields();
+  }, [fetchTags, fetchCustomFields]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -349,7 +493,24 @@ export default function ContactsPage() {
   const allTags = Object.values(tagsMap).sort((a, b) =>
     a.name.localeCompare(b.name)
   );
-  const hasActiveFilters = search.trim().length > 0 || selectedTagIds.length > 0;
+  const customFieldById = Object.fromEntries(
+    customFields.map((f) => [f.id, f]),
+  );
+  const activeFieldFiltersList = Object.entries(selectedFieldFilters).flatMap(
+    ([fieldId, values]) =>
+      values.map((value) => ({
+        fieldId,
+        fieldName: customFieldById[fieldId]?.field_name ?? fieldId,
+        value,
+      })),
+  );
+  const fieldsWithOptions = customFields.filter(
+    (f) => (fieldFilterOptions[f.id]?.length ?? 0) > 0,
+  );
+  const hasActiveFilters =
+    search.trim().length > 0 ||
+    selectedTagIds.length > 0 ||
+    activeFieldFiltersList.length > 0;
 
   function toggleTagFilter(tagId: string) {
     setSelectedTagIds((prev) =>
@@ -362,6 +523,34 @@ export default function ContactsPage() {
 
   function clearTagFilters() {
     setSelectedTagIds([]);
+    setPage(0);
+  }
+
+  function toggleFieldFilter(fieldId: string, value: string) {
+    setSelectedFieldFilters((prev) => {
+      const existing = prev[fieldId] ?? [];
+      const nextValues = existing.includes(value)
+        ? existing.filter((v) => v !== value)
+        : [...existing, value];
+      const next = { ...prev };
+      if (nextValues.length === 0) {
+        delete next[fieldId];
+      } else {
+        next[fieldId] = nextValues;
+      }
+      return next;
+    });
+    setPage(0);
+  }
+
+  function clearFieldFilters() {
+    setSelectedFieldFilters({});
+    setPage(0);
+  }
+
+  function clearAllFilterSelections() {
+    setSelectedTagIds([]);
+    setSelectedFieldFilters({});
     setPage(0);
   }
 
@@ -408,9 +597,9 @@ export default function ContactsPage() {
         </div>
       </div>
 
-      {/* Search + tag filter */}
+      {/* Search + tag filter + lead detail filter */}
       <div className="space-y-2">
-        <div className="flex flex-col sm:flex-row gap-2">
+        <div className="flex flex-col sm:flex-row flex-wrap gap-2">
           <div className="relative w-full max-w-sm">
             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
             <Input
@@ -486,10 +675,82 @@ export default function ContactsPage() {
               )}
             </PopoverContent>
           </Popover>
+
+          <Popover>
+            <PopoverTrigger
+              render={
+                <Button
+                  variant="outline"
+                  className="border-border text-muted-foreground hover:bg-muted shrink-0"
+                />
+              }
+            >
+              <SlidersHorizontal className="size-4" />
+              {t('filterByDetails')}
+              {activeFieldFiltersList.length > 0 && (
+                <span className="ml-1 inline-flex items-center justify-center rounded-full bg-primary px-1.5 text-[10px] font-semibold text-primary-foreground">
+                  {activeFieldFiltersList.length}
+                </span>
+              )}
+            </PopoverTrigger>
+            <PopoverContent align="start" className="w-80 p-0">
+              <div className="flex items-center justify-between px-3 py-2 border-b border-border">
+                <span className="text-sm font-medium text-popover-foreground">
+                  {t('filterByDetails')}
+                </span>
+                {activeFieldFiltersList.length > 0 && (
+                  <button
+                    onClick={clearFieldFilters}
+                    className="text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    {t('clearAll')}
+                  </button>
+                )}
+              </div>
+              {fieldsWithOptions.length === 0 ? (
+                <p className="px-3 py-4 text-sm text-muted-foreground text-center">
+                  {t('noDetailsYet')}
+                </p>
+              ) : (
+                <div className="max-h-80 overflow-y-auto divide-y divide-border">
+                  {fieldsWithOptions.map((field) => {
+                    const options = fieldFilterOptions[field.id] ?? [];
+                    const chosen = selectedFieldFilters[field.id] ?? [];
+                    return (
+                      <div key={field.id} className="px-3 py-2.5 space-y-1.5">
+                        <p className="text-xs font-medium text-muted-foreground">
+                          {field.field_name}
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {options.map((value) => {
+                            const active = chosen.includes(value);
+                            return (
+                              <button
+                                key={value}
+                                type="button"
+                                onClick={() => toggleFieldFilter(field.id, value)}
+                                className={`rounded-md px-2 py-0.5 text-xs transition-colors cursor-pointer ${
+                                  active
+                                    ? 'bg-primary text-primary-foreground font-medium'
+                                    : 'bg-muted text-popover-foreground hover:bg-muted/80'
+                                }`}
+                              >
+                                {value}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </PopoverContent>
+          </Popover>
         </div>
 
-        {/* Active tag-filter chips */}
-        {selectedTagIds.length > 0 && (
+        {/* Active tag & detail filter chips */}
+        {(selectedTagIds.length > 0 || activeFieldFiltersList.length > 0) && (
           <div className="flex flex-wrap items-center gap-1.5">
             {selectedTagIds.map((id) => {
               const tag = tagsMap[id];
@@ -514,8 +775,28 @@ export default function ContactsPage() {
                 </span>
               );
             })}
+            {activeFieldFiltersList.map((f) => (
+              <span
+                key={`${f.fieldId}:${f.value}`}
+                className="inline-flex items-center gap-1 rounded-full bg-primary/15 text-primary px-2 py-0.5 text-[11px] font-medium"
+              >
+                <span>
+                  {f.fieldName}: {f.value}
+                </span>
+                <button
+                  onClick={() => toggleFieldFilter(f.fieldId, f.value)}
+                  aria-label={t('removeDetailFilter', {
+                    label: f.fieldName,
+                    value: f.value,
+                  })}
+                  className="hover:opacity-70"
+                >
+                  <X className="size-3" />
+                </button>
+              </span>
+            ))}
             <button
-              onClick={clearTagFilters}
+              onClick={clearAllFilterSelections}
               className="text-xs text-muted-foreground hover:text-foreground px-1"
             >
               {t('clearAll')}
@@ -569,6 +850,7 @@ export default function ContactsPage() {
               </TableHead>
               <TableHead className="text-muted-foreground">{t('tableColumns.name')}</TableHead>
               <TableHead className="text-muted-foreground">{t('tableColumns.phone')}</TableHead>
+              <TableHead className="text-muted-foreground hidden sm:table-cell">{t('tableColumns.details')}</TableHead>
               <TableHead className="text-muted-foreground hidden md:table-cell">{t('tableColumns.email')}</TableHead>
               <TableHead className="text-muted-foreground hidden lg:table-cell">{t('tableColumns.company')}</TableHead>
               <TableHead className="text-muted-foreground hidden md:table-cell">{t('tableColumns.tags')}</TableHead>
@@ -579,7 +861,7 @@ export default function ContactsPage() {
           <TableBody>
             {loading ? (
               <TableRow className="border-border">
-                <TableCell colSpan={8} className="text-center py-12">
+                <TableCell colSpan={9} className="text-center py-12">
                   <div className="flex flex-col items-center gap-2">
                     <Loader2 className="size-6 animate-spin text-primary" />
                     <p className="text-sm text-muted-foreground">{t('loading')}</p>
@@ -588,7 +870,7 @@ export default function ContactsPage() {
               </TableRow>
             ) : contacts.length === 0 ? (
               <TableRow className="border-border">
-                <TableCell colSpan={8} className="text-center py-12">
+                <TableCell colSpan={9} className="text-center py-12">
                   <div className="flex flex-col items-center gap-2">
                     <Users className="size-8 text-muted-foreground" />
                     <p className="text-sm text-muted-foreground">
@@ -627,10 +909,42 @@ export default function ContactsPage() {
                     />
                   </TableCell>
                   <TableCell className="text-foreground font-medium">
-                    {contact.name || <span className="text-muted-foreground italic">{t('unnamed')}</span>}
+                    <div>
+                      {contact.name || <span className="text-muted-foreground italic">{t('unnamed')}</span>}
+                    </div>
+                    {contact.details && contact.details.length > 0 && (
+                      <div className="mt-1 flex flex-wrap gap-1 sm:hidden">
+                        {contact.details.slice(0, 3).map((d) => (
+                          <span
+                            key={d.fieldId}
+                            className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-foreground"
+                          >
+                            <span className="text-muted-foreground">{d.fieldName}:</span>
+                            <span>{d.value}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </TableCell>
                   <TableCell className="text-muted-foreground font-mono text-xs">
                     {contact.phone}
+                  </TableCell>
+                  <TableCell className="hidden sm:table-cell max-w-xs">
+                    {contact.details && contact.details.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {contact.details.map((d) => (
+                          <span
+                            key={d.fieldId}
+                            className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[11px] text-foreground"
+                          >
+                            <span className="text-muted-foreground">{d.fieldName}:</span>
+                            <span className="font-medium">{d.value}</span>
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground text-xs">-</span>
+                    )}
                   </TableCell>
                   <TableCell className="text-muted-foreground hidden md:table-cell text-sm">
                     {contact.email || <span className="text-muted-foreground">-</span>}
@@ -784,11 +1098,15 @@ export default function ContactsPage() {
         open={detailOpen}
         onOpenChange={setDetailOpen}
         contactId={detailContactId}
-        onUpdated={fetchContacts}
+        onUpdated={() => {
+          fetchContacts();
+          fetchCustomFields();
+        }}
         onDeleted={() => {
           setDetailOpen(false);
           setDetailContactId(null);
           fetchContacts();
+          fetchCustomFields();
         }}
       />
 
@@ -803,7 +1121,10 @@ export default function ContactsPage() {
       {canEditSettings && (
         <CustomFieldsManager
           open={customFieldsOpen}
-          onOpenChange={setCustomFieldsOpen}
+          onOpenChange={(open) => {
+            setCustomFieldsOpen(open);
+            if (!open) fetchCustomFields();
+          }}
         />
       )}
 
