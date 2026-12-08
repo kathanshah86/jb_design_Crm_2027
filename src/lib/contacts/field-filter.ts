@@ -76,3 +76,19 @@ export function buildContactFieldEntries(
   }
   return entries;
 }
+
+/**
+ * Look up a contact's value for a custom field by its field name
+ * (case-insensitive), returning `null` if absent.
+ */
+export function getContactFieldValue(
+  details: readonly ContactFieldEntry[] | undefined,
+  fieldName: string,
+): string | null {
+  if (!details || details.length === 0) return null;
+  const target = fieldName.trim().toLowerCase();
+  const match = details.find(
+    (entry) => entry.fieldName.trim().toLowerCase() === target,
+  );
+  return match?.value ?? null;
+}

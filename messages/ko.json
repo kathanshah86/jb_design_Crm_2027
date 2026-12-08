@@ -548,9 +548,13 @@
       "searchPlaceholder": "이름, 전화번호, 이메일로 검색...",
       "filterByTags": "태그로 필터링",
       "filterByDetails": "세부 정보로 필터링",
+      "tabAllContacts": "모든 연락처",
+      "tabLeads": "리드",
+      "allOption": "모든 {field}",
       "clearAll": "모두 지우기",
       "noTagsYet": "아직 태그가 없습니다.",
       "noDetailsYet": "아직 기록된 세부 정보가 없습니다.",
+      "noLeadsYet": "아직 기록된 리드 응답이 없습니다.",
       "selectedCount": "{count}개 선택됨",
       "clearSelection": "지우기",
       "deleteSelected": "선택 항목 삭제",
@@ -562,6 +566,14 @@
         "details": "리드 세부 정보",
         "tags": "태그",
         "createdAt": "생성일"
+      },
+      "leadColumns": {
+        "role": "역할",
+        "projectType": "프로젝트 유형",
+        "size": "BHK / 면적",
+        "status": "진행 상태",
+        "location": "위치",
+        "notes": "제품 및 세부 정보"
       },
       "loading": "연락처를 불러오는 중...",
       "noContactsMatch": "필터와 일치하는 연락처가 없습니다.",

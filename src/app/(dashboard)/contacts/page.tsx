@@ -69,6 +69,7 @@ import {
 } from '@/lib/contacts/delete-contact-api';
 import {
   buildContactFieldEntries,
+  getContactFieldValue,
   intersectContactIdSets,
   sortCustomFields,
   type ContactFieldEntry,
@@ -89,6 +90,7 @@ export default function ContactsPage() {
   const canEdit = useCan('send-messages');
   const canEditSettings = useCan('edit-settings');
 
+  const [activeSection, setActiveSection] = useState<'all' | 'leads'>('all');
   const [contacts, setContacts] = useState<ContactWithTags[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -191,14 +193,22 @@ export default function ContactsPage() {
     let count: number;
     let countIsExact = true;
 
-    if (activeFieldFilterEntries.length > 0) {
-      const filterLookups = activeFieldFilterEntries.map(([fieldId, values]) =>
-        supabase
-          .from('contact_custom_values')
-          .select('contact_id')
-          .eq('custom_field_id', fieldId)
-          .in('value', values),
-      );
+    if (activeFieldFilterEntries.length > 0 || activeSection === 'leads') {
+      const filterLookups =
+        activeFieldFilterEntries.length > 0
+          ? activeFieldFilterEntries.map(([fieldId, values]) =>
+              supabase
+                .from('contact_custom_values')
+                .select('contact_id')
+                .eq('custom_field_id', fieldId)
+                .in('value', values),
+            )
+          : [
+              supabase
+                .from('contact_custom_values')
+                .select('contact_id')
+                .neq('value', ''),
+            ];
       if (selectedTagIds.length > 0) {
         filterLookups.push(
           supabase
@@ -216,10 +226,14 @@ export default function ContactsPage() {
         return;
       }
 
-      const matchedContactIds = intersectContactIdSets(
-        filterResults.map((res) =>
-          ((res.data ?? []) as { contact_id: string }[]).map(
-            (r) => r.contact_id,
+      const matchedContactIds = Array.from(
+        new Set(
+          intersectContactIdSets(
+            filterResults.map((res) =>
+              ((res.data ?? []) as { contact_id: string }[]).map(
+                (r) => r.contact_id,
+              ),
+            ),
           ),
         ),
       );
@@ -367,6 +381,7 @@ export default function ContactsPage() {
     setLoading(false);
   }, [
     supabase,
+    activeSection,
     page,
     search,
     selectedTagIds,
@@ -597,6 +612,38 @@ export default function ContactsPage() {
         </div>
       </div>
 
+      {/* Section tabs: All Contacts vs Leads (button/flow responses) */}
+      <div className="flex items-center gap-1 border-b border-border">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveSection('all');
+            setPage(0);
+          }}
+          className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+            activeSection === 'all'
+              ? 'border-primary text-primary'
+              : 'border-transparent text-muted-foreground hover:text-foreground'
+          }`}
+        >
+          {t('tabAllContacts')}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setActiveSection('leads');
+            setPage(0);
+          }}
+          className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+            activeSection === 'leads'
+              ? 'border-primary text-primary'
+              : 'border-transparent text-muted-foreground hover:text-foreground'
+          }`}
+        >
+          {t('tabLeads')}
+        </button>
+      </div>
+
       {/* Search + tag filter + lead detail filter */}
       <div className="space-y-2">
         <div className="flex flex-col sm:flex-row flex-wrap gap-2">
@@ -803,6 +850,49 @@ export default function ContactsPage() {
             </button>
           </div>
         )}
+
+        {/* Quick-filter dropdowns directly visible inside the Leads section */}
+        {activeSection === 'leads' && fieldsWithOptions.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            {fieldsWithOptions.map((field) => {
+              const options = fieldFilterOptions[field.id] ?? [];
+              const currentVal =
+                selectedFieldFilters[field.id]?.length === 1
+                  ? selectedFieldFilters[field.id][0]
+                  : '';
+              return (
+                <select
+                  key={field.id}
+                  aria-label={field.field_name}
+                  value={currentVal}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSelectedFieldFilters((prev) => {
+                      const next = { ...prev };
+                      if (!val) {
+                        delete next[field.id];
+                      } else {
+                        next[field.id] = [val];
+                      }
+                      return next;
+                    });
+                    setPage(0);
+                  }}
+                  className="h-8 rounded-md border border-border bg-card px-2.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                >
+                  <option value="">
+                    {t('allOption', { field: field.field_name })}
+                  </option>
+                  {options.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {field.field_name}: {opt}
+                    </option>
+                  ))}
+                </select>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Bulk action bar */}
@@ -838,25 +928,47 @@ export default function ContactsPage() {
       <div className="rounded-lg border border-border overflow-hidden">
         <Table>
           <TableHeader>
-            <TableRow className="border-border hover:bg-transparent">
-              <TableHead className="w-10">
-                <Checkbox
-                  checked={allOnPageSelected}
-                  indeterminate={!allOnPageSelected && someOnPageSelected}
-                  onCheckedChange={toggleSelectAll}
-                  disabled={contacts.length === 0}
-                  aria-label={t('selectAllOnPage')}
-                />
-              </TableHead>
-              <TableHead className="text-muted-foreground">{t('tableColumns.name')}</TableHead>
-              <TableHead className="text-muted-foreground">{t('tableColumns.phone')}</TableHead>
-              <TableHead className="text-muted-foreground hidden sm:table-cell">{t('tableColumns.details')}</TableHead>
-              <TableHead className="text-muted-foreground hidden md:table-cell">{t('tableColumns.email')}</TableHead>
-              <TableHead className="text-muted-foreground hidden lg:table-cell">{t('tableColumns.company')}</TableHead>
-              <TableHead className="text-muted-foreground hidden md:table-cell">{t('tableColumns.tags')}</TableHead>
-              <TableHead className="text-muted-foreground hidden lg:table-cell">{t('tableColumns.createdAt')}</TableHead>
-              <TableHead className="text-muted-foreground w-12" />
-            </TableRow>
+            {activeSection === 'leads' ? (
+              <TableRow className="border-border hover:bg-transparent">
+                <TableHead className="w-10">
+                  <Checkbox
+                    checked={allOnPageSelected}
+                    indeterminate={!allOnPageSelected && someOnPageSelected}
+                    onCheckedChange={toggleSelectAll}
+                    disabled={contacts.length === 0}
+                    aria-label={t('selectAllOnPage')}
+                  />
+                </TableHead>
+                <TableHead className="text-muted-foreground">{t('tableColumns.name')}</TableHead>
+                <TableHead className="text-muted-foreground">{t('leadColumns.role')}</TableHead>
+                <TableHead className="text-muted-foreground">{t('leadColumns.projectType')}</TableHead>
+                <TableHead className="text-muted-foreground hidden sm:table-cell">{t('leadColumns.size')}</TableHead>
+                <TableHead className="text-muted-foreground hidden md:table-cell">{t('leadColumns.status')}</TableHead>
+                <TableHead className="text-muted-foreground hidden md:table-cell">{t('leadColumns.location')}</TableHead>
+                <TableHead className="text-muted-foreground hidden lg:table-cell">{t('leadColumns.notes')}</TableHead>
+                <TableHead className="text-muted-foreground w-12" />
+              </TableRow>
+            ) : (
+              <TableRow className="border-border hover:bg-transparent">
+                <TableHead className="w-10">
+                  <Checkbox
+                    checked={allOnPageSelected}
+                    indeterminate={!allOnPageSelected && someOnPageSelected}
+                    onCheckedChange={toggleSelectAll}
+                    disabled={contacts.length === 0}
+                    aria-label={t('selectAllOnPage')}
+                  />
+                </TableHead>
+                <TableHead className="text-muted-foreground">{t('tableColumns.name')}</TableHead>
+                <TableHead className="text-muted-foreground">{t('tableColumns.phone')}</TableHead>
+                <TableHead className="text-muted-foreground hidden sm:table-cell">{t('tableColumns.details')}</TableHead>
+                <TableHead className="text-muted-foreground hidden md:table-cell">{t('tableColumns.email')}</TableHead>
+                <TableHead className="text-muted-foreground hidden lg:table-cell">{t('tableColumns.company')}</TableHead>
+                <TableHead className="text-muted-foreground hidden md:table-cell">{t('tableColumns.tags')}</TableHead>
+                <TableHead className="text-muted-foreground hidden lg:table-cell">{t('tableColumns.createdAt')}</TableHead>
+                <TableHead className="text-muted-foreground w-12" />
+              </TableRow>
+            )}
           </TableHeader>
           <TableBody>
             {loading ? (
@@ -876,9 +988,11 @@ export default function ContactsPage() {
                     <p className="text-sm text-muted-foreground">
                       {hasActiveFilters
                         ? t('noContactsMatch')
-                        : t('noContactsYet')}
+                        : activeSection === 'leads'
+                          ? t('noLeadsYet')
+                          : t('noContactsYet')}
                     </p>
-                    {!hasActiveFilters && (
+                    {!hasActiveFilters && activeSection === 'all' && (
                       <GatedButton
                         canAct={canEdit}
                         gateReason={tGate('reasons.addOrImportContacts')}
@@ -895,95 +1009,147 @@ export default function ContactsPage() {
                 </TableCell>
               </TableRow>
             ) : (
-              contacts.map((contact) => (
-                <TableRow
-                  key={contact.id}
-                  className="border-border hover:bg-muted/50 cursor-pointer"
-                  onClick={() => openDetail(contact.id)}
-                >
-                  <TableCell onClick={(e) => e.stopPropagation()}>
-                    <Checkbox
-                      checked={selected.has(contact.id)}
-                      onCheckedChange={() => toggleSelect(contact.id)}
-                      aria-label={t('selectContact', { name: contact.name || contact.phone })}
-                    />
-                  </TableCell>
-                  <TableCell className="text-foreground font-medium">
-                    <div>
-                      {contact.name || <span className="text-muted-foreground italic">{t('unnamed')}</span>}
-                    </div>
-                    {contact.details && contact.details.length > 0 && (
-                      <div className="mt-1 flex flex-wrap gap-1 sm:hidden">
-                        {contact.details.slice(0, 3).map((d) => (
-                          <span
-                            key={d.fieldId}
-                            className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-foreground"
-                          >
-                            <span className="text-muted-foreground">{d.fieldName}:</span>
-                            <span>{d.value}</span>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </TableCell>
-                  <TableCell className="text-muted-foreground font-mono text-xs">
-                    {contact.phone}
-                  </TableCell>
-                  <TableCell className="hidden sm:table-cell max-w-xs">
-                    {contact.details && contact.details.length > 0 ? (
-                      <div className="flex flex-wrap gap-1">
-                        {contact.details.map((d) => (
-                          <span
-                            key={d.fieldId}
-                            className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[11px] text-foreground"
-                          >
-                            <span className="text-muted-foreground">{d.fieldName}:</span>
-                            <span className="font-medium">{d.value}</span>
-                          </span>
-                        ))}
-                      </div>
+              contacts.map((contact) => {
+                const role = getContactFieldValue(contact.details, 'Role');
+                const projectType = getContactFieldValue(contact.details, 'Project Type');
+                const bhk = getContactFieldValue(contact.details, 'BHK');
+                const sqft = getContactFieldValue(contact.details, 'Sq. Ft.');
+                const sizeVal = bhk || sqft;
+                const projectStatus = getContactFieldValue(contact.details, 'Project Status');
+                const location = getContactFieldValue(contact.details, 'Location');
+                const products = getContactFieldValue(contact.details, 'Products');
+                const contactDetails = getContactFieldValue(contact.details, 'Contact Details');
+                const extraDetails = getContactFieldValue(contact.details, 'Additional Details');
+                const leadNotes = [products, contactDetails, extraDetails].filter(Boolean);
+
+                return (
+                  <TableRow
+                    key={contact.id}
+                    className="border-border hover:bg-muted/50 cursor-pointer"
+                    onClick={() => openDetail(contact.id)}
+                  >
+                    <TableCell onClick={(e) => e.stopPropagation()}>
+                      <Checkbox
+                        checked={selected.has(contact.id)}
+                        onCheckedChange={() => toggleSelect(contact.id)}
+                        aria-label={t('selectContact', { name: contact.name || contact.phone })}
+                      />
+                    </TableCell>
+                    {activeSection === 'leads' ? (
+                      <>
+                        <TableCell className="text-foreground font-medium">
+                          <div>
+                            {contact.name || <span className="text-muted-foreground italic">{t('unnamed')}</span>}
+                          </div>
+                          <div className="text-muted-foreground font-mono text-[11px]">
+                            {contact.phone}
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          {role ? (
+                            <span className="inline-flex items-center rounded-full bg-primary/15 text-primary px-2 py-0.5 text-xs font-medium">
+                              {role}
+                            </span>
+                          ) : (
+                            <span className="text-muted-foreground text-xs">-</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-sm text-foreground">
+                          {projectType || <span className="text-muted-foreground text-xs">-</span>}
+                        </TableCell>
+                        <TableCell className="hidden sm:table-cell text-sm text-foreground">
+                          {sizeVal || <span className="text-muted-foreground text-xs">-</span>}
+                        </TableCell>
+                        <TableCell className="hidden md:table-cell text-sm text-foreground">
+                          {projectStatus || <span className="text-muted-foreground text-xs">-</span>}
+                        </TableCell>
+                        <TableCell className="hidden md:table-cell text-sm text-foreground">
+                          {location || <span className="text-muted-foreground text-xs">-</span>}
+                        </TableCell>
+                        <TableCell className="hidden lg:table-cell max-w-xs text-xs text-muted-foreground">
+                          {leadNotes.length > 0 ? leadNotes.join(' · ') : '-'}
+                        </TableCell>
+                      </>
                     ) : (
-                      <span className="text-muted-foreground text-xs">-</span>
+                      <>
+                        <TableCell className="text-foreground font-medium">
+                          <div>
+                            {contact.name || <span className="text-muted-foreground italic">{t('unnamed')}</span>}
+                          </div>
+                          {contact.details && contact.details.length > 0 && (
+                            <div className="mt-1 flex flex-wrap gap-1 sm:hidden">
+                              {contact.details.slice(0, 3).map((d) => (
+                                <span
+                                  key={d.fieldId}
+                                  className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-foreground"
+                                >
+                                  <span className="text-muted-foreground">{d.fieldName}:</span>
+                                  <span>{d.value}</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-muted-foreground font-mono text-xs">
+                          {contact.phone}
+                        </TableCell>
+                        <TableCell className="hidden sm:table-cell max-w-xs">
+                          {contact.details && contact.details.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {contact.details.map((d) => (
+                                <span
+                                  key={d.fieldId}
+                                  className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[11px] text-foreground"
+                                >
+                                  <span className="text-muted-foreground">{d.fieldName}:</span>
+                                  <span className="font-medium">{d.value}</span>
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-muted-foreground text-xs">-</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-muted-foreground hidden md:table-cell text-sm">
+                          {contact.email || <span className="text-muted-foreground">-</span>}
+                        </TableCell>
+                        <TableCell className="text-muted-foreground hidden lg:table-cell text-sm">
+                          {contact.company || <span className="text-muted-foreground">-</span>}
+                        </TableCell>
+                        <TableCell className="hidden md:table-cell">
+                          <div className="flex flex-wrap gap-1">
+                            {contact.tags && contact.tags.length > 0 ? (
+                              contact.tags.slice(0, 3).map((tag) => (
+                                <span
+                                  key={tag.id}
+                                  className="inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium"
+                                  style={{
+                                    backgroundColor: tag.color + '20',
+                                    color: tag.color,
+                                  }}
+                                >
+                                  {tag.name}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="text-muted-foreground text-xs">-</span>
+                            )}
+                            {contact.tags && contact.tags.length > 3 && (
+                              <span className="text-[10px] text-muted-foreground">
+                                +{contact.tags.length - 3}
+                              </span>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="text-muted-foreground text-xs hidden lg:table-cell">
+                          {new Date(contact.created_at).toLocaleDateString(locale, {
+                            month: 'short',
+                            day: 'numeric',
+                            year: 'numeric',
+                          })}
+                        </TableCell>
+                      </>
                     )}
-                  </TableCell>
-                  <TableCell className="text-muted-foreground hidden md:table-cell text-sm">
-                    {contact.email || <span className="text-muted-foreground">-</span>}
-                  </TableCell>
-                  <TableCell className="text-muted-foreground hidden lg:table-cell text-sm">
-                    {contact.company || <span className="text-muted-foreground">-</span>}
-                  </TableCell>
-                  <TableCell className="hidden md:table-cell">
-                    <div className="flex flex-wrap gap-1">
-                      {contact.tags && contact.tags.length > 0 ? (
-                        contact.tags.slice(0, 3).map((tag) => (
-                          <span
-                            key={tag.id}
-                            className="inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium"
-                            style={{
-                              backgroundColor: tag.color + '20',
-                              color: tag.color,
-                            }}
-                          >
-                            {tag.name}
-                          </span>
-                        ))
-                      ) : (
-                        <span className="text-muted-foreground text-xs">-</span>
-                      )}
-                      {contact.tags && contact.tags.length > 3 && (
-                        <span className="text-[10px] text-muted-foreground">
-                          +{contact.tags.length - 3}
-                        </span>
-                      )}
-                    </div>
-                  </TableCell>
-                  <TableCell className="text-muted-foreground text-xs hidden lg:table-cell">
-                    {new Date(contact.created_at).toLocaleDateString(locale, {
-                      month: 'short',
-                      day: 'numeric',
-                      year: 'numeric',
-                    })}
-                  </TableCell>
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     <div className="flex items-center justify-end gap-1">
                       <GatedButton
@@ -1035,7 +1201,8 @@ export default function ContactsPage() {
                     </div>
                   </TableCell>
                 </TableRow>
-              ))
+                );
+              })
             )}
           </TableBody>
         </Table>

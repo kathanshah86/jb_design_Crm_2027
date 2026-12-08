@@ -3,6 +3,7 @@ import type { CustomField } from '@/types';
 
 import {
   buildContactFieldEntries,
+  getContactFieldValue,
   intersectContactIdSets,
   sortCustomFields,
 } from './field-filter';
@@ -72,5 +73,18 @@ describe('buildContactFieldEntries', () => {
       { fieldId: 'f-role', fieldName: 'Role', value: 'Customer' },
       { fieldId: 'f-bhk', fieldName: 'BHK', value: '3BHK' },
     ]);
+  });
+});
+
+describe('getContactFieldValue', () => {
+  it('matches field names case-insensitively and returns null when absent', () => {
+    const entries = [
+      { fieldId: 'f-role', fieldName: 'Role', value: 'Customer' },
+      { fieldId: 'f-bhk', fieldName: 'BHK', value: '2BHK' },
+    ];
+    expect(getContactFieldValue(entries, 'role')).toBe('Customer');
+    expect(getContactFieldValue(entries, 'BHK')).toBe('2BHK');
+    expect(getContactFieldValue(entries, 'Location')).toBeNull();
+    expect(getContactFieldValue(undefined, 'Role')).toBeNull();
   });
 });

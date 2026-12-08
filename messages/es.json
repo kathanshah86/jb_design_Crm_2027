@@ -548,9 +548,13 @@
       "searchPlaceholder": "Buscar por nombre, teléfono o correo...",
       "filterByTags": "Filtrar por etiquetas",
       "filterByDetails": "Filtrar por detalles",
+      "tabAllContacts": "Todos los contactos",
+      "tabLeads": "Leads",
+      "allOption": "Todos ({field})",
       "clearAll": "Limpiar todo",
       "noTagsYet": "Aún no hay etiquetas.",
       "noDetailsYet": "Aún no hay detalles registrados.",
+      "noLeadsYet": "Aún no hay respuestas de leads registradas.",
       "selectedCount": "{count} seleccionados",
       "clearSelection": "Limpiar",
       "deleteSelected": "Eliminar seleccionados",
@@ -562,6 +566,14 @@
         "details": "Detalles del lead",
         "tags": "Etiquetas",
         "createdAt": "Creado"
+      },
+      "leadColumns": {
+        "role": "Rol",
+        "projectType": "Tipo de proyecto",
+        "size": "BHK / Pies²",
+        "status": "Estado",
+        "location": "Ubicación",
+        "notes": "Productos y detalles"
       },
       "loading": "Cargando contactos...",
       "noContactsMatch": "Ningún contacto coincide con tus filtros.",

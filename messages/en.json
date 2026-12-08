@@ -548,9 +548,13 @@
       "searchPlaceholder": "Search by name, phone, or email...",
       "filterByTags": "Filter by tags",
       "filterByDetails": "Filter by details",
+      "tabAllContacts": "All Contacts",
+      "tabLeads": "Leads",
+      "allOption": "All {field}",
       "clearAll": "Clear all",
       "noTagsYet": "No tags yet.",
       "noDetailsYet": "No lead details recorded yet.",
+      "noLeadsYet": "No lead responses recorded yet.",
       "selectedCount": "{count} selected",
       "clearSelection": "Clear",
       "deleteSelected": "Delete selected",
@@ -562,6 +566,14 @@
         "details": "Lead Details",
         "tags": "Tags",
         "createdAt": "Created"
+      },
+      "leadColumns": {
+        "role": "Role",
+        "projectType": "Project Type",
+        "size": "BHK / Sq. Ft.",
+        "status": "Project Status",
+        "location": "Location",
+        "notes": "Products & Details"
       },
       "loading": "Loading contacts...",
       "noContactsMatch": "No contacts match your filters.",
