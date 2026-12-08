@@ -8,8 +8,11 @@
 // `created: false`; a new row returns 201 with `created: true`.
 // ============================================================
 
+import { after } from 'next/server';
+
 import { requireApiKey } from '@/lib/auth/api-context';
 import { ok, okList, fail, toApiErrorResponse } from '@/lib/api/v1/respond';
+import { runAutomationsForTrigger } from '@/lib/automations/engine';
 import {
   parseListParams,
   keysetFilter,
@@ -135,6 +138,15 @@ export async function POST(request: Request) {
     }
 
     const contact = await getContactById(ctx.supabase, ctx.accountId, id);
+    if (created) {
+      after(() =>
+        runAutomationsForTrigger({
+          accountId: ctx.accountId,
+          triggerType: 'new_contact_created',
+          contactId: id,
+        })
+      );
+    }
     return ok(contact, created ? 201 : 200);
   } catch (err) {
     if (err instanceof ContactError) {

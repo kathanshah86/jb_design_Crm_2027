@@ -1229,3 +1229,28 @@ describe('inbound webhook: first_inbound_message fires once', () => {
     expect(h.state.firstInboundClaims).toBe(0)
   })
 })
+
+describe('inbound webhook: new_contact_created suppressed when flow consumes', () => {
+  const newContactTriggersFired = () =>
+    h.runAutomationsForTrigger.mock.calls.map(
+      ([arg]) => (arg as { triggerType: string }).triggerType,
+    )
+
+  it('fires new_contact_created for a brand-new contact when no flow consumed it', async () => {
+    mockFindExistingContact.mockResolvedValue(null)
+    h.dispatchInboundToFlows.mockResolvedValue({ consumed: false })
+
+    await runWebhook()
+
+    expect(newContactTriggersFired()).toContain('new_contact_created')
+  })
+
+  it('suppresses new_contact_created when a flow already consumed the inbound greeting', async () => {
+    mockFindExistingContact.mockResolvedValue(null)
+    h.dispatchInboundToFlows.mockResolvedValue({ consumed: true })
+
+    await runWebhook()
+
+    expect(newContactTriggersFired()).not.toContain('new_contact_created')
+  })
+})

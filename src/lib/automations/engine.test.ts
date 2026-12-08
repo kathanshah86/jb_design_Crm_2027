@@ -169,6 +169,10 @@ vi.mock("./meta-send", () => ({
   engineSendInteractive: vi.fn(async () => ({ whatsapp_message_id: "m1" })),
 }));
 
+vi.mock("@/lib/whatsapp/resolve-conversation", () => ({
+  findOrCreateConversationRow: vi.fn(async () => ({ id: "conv-created", created: true })),
+}));
+
 import {
   STALLED_CLAIM_MS,
   claimPendingExecution,
@@ -179,7 +183,8 @@ import {
   runAutomationsForTrigger,
   triggerMatches,
 } from "./engine";
-import { engineSendInteractive, engineSendText } from "./meta-send";
+import { engineSendInteractive, engineSendTemplate, engineSendText } from "./meta-send";
+import { findOrCreateConversationRow } from "@/lib/whatsapp/resolve-conversation";
 import type { Automation, KeywordMatchTriggerConfig } from "@/types";
 
 const ACCOUNT = "acct-1";
@@ -1221,6 +1226,61 @@ describe("wait_for_reply", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe("new_contact_created — send_template", () => {
+    it("creates a conversation if none exists yet and sends the template", async () => {
+      h.state.owned = { id: "c-new" };
+      h.state.ownedConversation = null;
+      h.state.automations = [
+        {
+          id: "auto-new-contact",
+          user_id: "u1",
+          account_id: ACCOUNT,
+          name: "Lead welcome",
+          trigger_type: "new_contact_created",
+          trigger_config: {},
+          is_active: true,
+        },
+      ];
+      h.state.steps = [
+        {
+          id: "s-tmpl",
+          automation_id: "auto-new-contact",
+          step_order: 0,
+          step_type: "send_template",
+          step_config: {
+            template_name: "lead_welcome",
+            language: "en_US",
+            variables: { "1": "Hello" },
+          },
+          parent_step_id: null,
+          branch: null,
+        },
+      ];
+
+      await runAutomationsForTrigger({
+        accountId: ACCOUNT,
+        triggerType: "new_contact_created",
+        contactId: "c-new",
+      });
+
+      expect(findOrCreateConversationRow).toHaveBeenCalledWith(
+        expect.anything(),
+        ACCOUNT,
+        "c-new",
+        "u1",
+      );
+      expect(engineSendTemplate).toHaveBeenCalledWith({
+        accountId: ACCOUNT,
+        userId: "u1",
+        conversationId: "conv-created",
+        contactId: "c-new",
+        templateName: "lead_welcome",
+        language: "en_US",
+        params: ["Hello"],
+      });
     });
   });
 });

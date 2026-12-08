@@ -402,6 +402,36 @@ async function findEntryFlow(
 // thread can quote the prompt the customer is replying to.
 // ============================================================
 
+/**
+ * Persist the `message_sent` audit row and look up our internal
+ * `messages.id` in parallel, then stash it on `flow_runs.last_prompt_message_id`.
+ */
+async function recordSentPrompt(
+  db: AdminClient,
+  runId: string,
+  nodeKey: string,
+  whatsappMessageId: string,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  const [, { data: msg }] = await Promise.all([
+    logEvent(db, runId, "message_sent", nodeKey, {
+      ...payload,
+      whatsapp_message_id: whatsappMessageId,
+    }),
+    db
+      .from("messages")
+      .select("id")
+      .eq("message_id", whatsappMessageId)
+      .maybeSingle(),
+  ]);
+  await db
+    .from("flow_runs")
+    .update({
+      last_prompt_message_id: (msg as { id: string } | null)?.id ?? null,
+    })
+    .eq("id", runId);
+}
+
 async function sendButtonsAndSuspend(
   db: AdminClient,
   run: FlowRunRow,
@@ -428,23 +458,9 @@ async function sendButtonsAndSuspend(
       title: interpolateVars(b.title, run.vars),
     })),
   });
-  await logEvent(db, run.id, "message_sent", node.node_key, {
+  await recordSentPrompt(db, run.id, node.node_key, whatsapp_message_id, {
     node_type: "send_buttons",
-    whatsapp_message_id,
   });
-  // Look up our internal message id so we can stash it on the run.
-  // Cheap — indexed on `messages.message_id`.
-  const { data: msg } = await db
-    .from("messages")
-    .select("id")
-    .eq("message_id", whatsapp_message_id)
-    .maybeSingle();
-  await db
-    .from("flow_runs")
-    .update({
-      last_prompt_message_id: (msg as { id: string } | null)?.id ?? null,
-    })
-    .eq("id", run.id);
   return { outcome: "advanced", node_key: node.node_key };
 }
 
@@ -474,21 +490,9 @@ async function sendListAndSuspend(
       })),
     })),
   });
-  await logEvent(db, run.id, "message_sent", node.node_key, {
+  await recordSentPrompt(db, run.id, node.node_key, whatsapp_message_id, {
     node_type: "send_list",
-    whatsapp_message_id,
   });
-  const { data: msg } = await db
-    .from("messages")
-    .select("id")
-    .eq("message_id", whatsapp_message_id)
-    .maybeSingle();
-  await db
-    .from("flow_runs")
-    .update({
-      last_prompt_message_id: (msg as { id: string } | null)?.id ?? null,
-    })
-    .eq("id", run.id);
   return { outcome: "advanced", node_key: node.node_key };
 }
 
@@ -624,274 +628,274 @@ async function endRun(
 // new current_node_key before returning.
 // ============================================================
 
+async function suspendAtNode(
+  db: AdminClient,
+  run: FlowRunRow,
+  nodeKey: string,
+): Promise<void> {
+  const advanced = await advanceCurrentNodeKey(
+    db,
+    run.id,
+    run.current_node_key,
+    nodeKey,
+  );
+  if (!advanced) {
+    await logEvent(db, run.id, "error", nodeKey, {
+      reason: "lost_race_during_advance",
+    });
+  }
+}
+
 async function advanceFromNodeKey(
   db: AdminClient,
   run: FlowRunRow,
   startNodeKey: string,
   nodes: Map<string, FlowNodeRow>,
 ): Promise<{ outcome: "advanced" | "completed" | "handed_off" }> {
+  // Audit events inside the advance loop are kicked off concurrently and
+  // drained in `finally` so Meta sends never block on sequential event INSERTs.
+  const pendingLogs: Promise<void>[] = [];
   let currentKey: string | null = startNodeKey;
-  for (let safety = 0; safety < MAX_NODES_PER_ADVANCE; safety += 1) {
-    if (!currentKey) {
-      await logEvent(db, run.id, "error", null, {
-        reason: "next_node_key was null mid-advance",
-      });
-      await endRun(db, run.id, "failed", "missing_next_node");
-      return { outcome: "completed" };
-    }
-    const node: FlowNodeRow | null = nodes.get(currentKey) ?? null;
-    if (!node) {
-      await logEvent(db, run.id, "error", currentKey, {
-        reason: "node_not_found",
-      });
-      await endRun(db, run.id, "failed", "node_not_found");
-      return { outcome: "completed" };
-    }
-    await logEvent(db, run.id, "node_entered", node.node_key, {
-      node_type: node.node_type,
-    });
 
-    if (node.node_type === "start") {
-      currentKey = (node.config as unknown as StartNodeConfig).next_node_key;
-      continue;
-    }
-    if (node.node_type === "send_message") {
-      const cfg = node.config as unknown as SendMessageNodeConfig;
-      try {
-        const { whatsapp_message_id } = await engineSendText({
-          accountId: run.account_id,
-    userId: run.user_id,
-          conversationId: run.conversation_id!,
-          contactId: run.contact_id!,
-          text: interpolateVars(cfg.text, run.vars),
-        });
-        await logEvent(db, run.id, "message_sent", node.node_key, {
-          node_type: "send_message",
-          whatsapp_message_id,
-        });
-      } catch (err) {
-        await logEvent(db, run.id, "error", node.node_key, {
-          reason: "send_text_failed",
-          detail: err instanceof Error ? err.message : String(err),
-        });
-        await endRun(db, run.id, "failed", "send_text_failed");
+  try {
+    for (let safety = 0; safety < MAX_NODES_PER_ADVANCE; safety += 1) {
+      if (!currentKey) {
+        pendingLogs.push(
+          logEvent(db, run.id, "error", null, {
+            reason: "next_node_key was null mid-advance",
+          }),
+        );
+        await endRun(db, run.id, "failed", "missing_next_node");
         return { outcome: "completed" };
       }
-      currentKey = cfg.next_node_key;
-      continue;
-    }
-    if (node.node_type === "send_media") {
-      const cfg = node.config as unknown as SendMediaNodeConfig;
-      try {
-        const { whatsapp_message_id } = await engineSendMedia({
-          accountId: run.account_id,
-    userId: run.user_id,
-          conversationId: run.conversation_id!,
-          contactId: run.contact_id!,
-          kind: cfg.media_type,
-          link: cfg.media_url,
-          caption: cfg.caption
-            ? interpolateVars(cfg.caption, run.vars)
-            : undefined,
-          filename: cfg.filename,
-        });
-        await logEvent(db, run.id, "message_sent", node.node_key, {
-          node_type: "send_media",
-          media_type: cfg.media_type,
-          whatsapp_message_id,
-        });
-      } catch (err) {
-        await logEvent(db, run.id, "error", node.node_key, {
-          reason: "send_media_failed",
-          detail: err instanceof Error ? err.message : String(err),
-        });
-        await endRun(db, run.id, "failed", "send_media_failed");
+      const node: FlowNodeRow | null = nodes.get(currentKey) ?? null;
+      if (!node) {
+        pendingLogs.push(
+          logEvent(db, run.id, "error", currentKey, {
+            reason: "node_not_found",
+          }),
+        );
+        await endRun(db, run.id, "failed", "node_not_found");
         return { outcome: "completed" };
       }
-      currentKey = cfg.next_node_key;
-      continue;
-    }
-    if (node.node_type === "collect_input") {
-      // Send the prompt and suspend. Customer's next TEXT reply will
-      // wake us up via handleReplyForActiveRun's collect_input branch.
-      const cfg = node.config as unknown as CollectInputNodeConfig;
-      try {
-        const { whatsapp_message_id } = await engineSendText({
-          accountId: run.account_id,
-    userId: run.user_id,
-          conversationId: run.conversation_id!,
-          contactId: run.contact_id!,
-          text: interpolateVars(cfg.prompt_text, run.vars),
-        });
-        await logEvent(db, run.id, "message_sent", node.node_key, {
-          node_type: "collect_input",
-          whatsapp_message_id,
-        });
-        const { data: msg } = await db
-          .from("messages")
-          .select("id")
-          .eq("message_id", whatsapp_message_id)
-          .maybeSingle();
-        await db
-          .from("flow_runs")
-          .update({
-            last_prompt_message_id: (msg as { id: string } | null)?.id ?? null,
-          })
-          .eq("id", run.id);
-      } catch (err) {
-        await logEvent(db, run.id, "error", node.node_key, {
-          reason: "collect_input_prompt_failed",
-          detail: err instanceof Error ? err.message : String(err),
-        });
-        await endRun(db, run.id, "failed", "collect_input_prompt_failed");
-        return { outcome: "completed" };
-      }
-      const advanced = await advanceCurrentNodeKey(
-        db,
-        run.id,
-        run.current_node_key,
-        node.node_key,
+      pendingLogs.push(
+        logEvent(db, run.id, "node_entered", node.node_key, {
+          node_type: node.node_type,
+        }),
       );
-      if (!advanced) {
-        await logEvent(db, run.id, "error", node.node_key, {
-          reason: "lost_race_during_advance",
-        });
+
+      if (node.node_type === "start") {
+        currentKey = (node.config as unknown as StartNodeConfig).next_node_key;
+        continue;
       }
-      return { outcome: "advanced" };
-    }
-    if (node.node_type === "condition") {
-      const cfg = node.config as unknown as ConditionNodeConfig;
-      let branch: "true" | "false";
-      try {
-        branch = (await evaluateConditionNode(db, run, cfg))
-          ? "true"
-          : "false";
-      } catch (err) {
-        await logEvent(db, run.id, "error", node.node_key, {
-          reason: "condition_evaluation_failed",
-          detail: err instanceof Error ? err.message : String(err),
-        });
-        await endRun(db, run.id, "failed", "condition_evaluation_failed");
-        return { outcome: "completed" };
-      }
-      currentKey =
-        branch === "true" ? cfg.true_next : cfg.false_next;
-      await logEvent(db, run.id, "node_entered", node.node_key, {
-        condition_result: branch,
-        advancing_to: currentKey,
-      });
-      continue;
-    }
-    if (node.node_type === "set_tag") {
-      const cfg = node.config as unknown as SetTagNodeConfig;
-      try {
-        if (cfg.mode === "add") {
-          await addContactTagAndDispatch({
-            db,
+      if (node.node_type === "send_message") {
+        const cfg = node.config as unknown as SendMessageNodeConfig;
+        try {
+          const { whatsapp_message_id } = await engineSendText({
             accountId: run.account_id,
+            userId: run.user_id,
+            conversationId: run.conversation_id!,
             contactId: run.contact_id!,
-            tagId: cfg.tag_id,
-            context: {
-              conversation_id: run.conversation_id ?? undefined,
-              vars: run.vars,
-            },
+            text: interpolateVars(cfg.text, run.vars),
           });
-        } else {
-          await removeContactTag(db, {
-            accountId: run.account_id,
-            contactId: run.contact_id!,
-            tagId: cfg.tag_id,
-          });
+          pendingLogs.push(
+            logEvent(db, run.id, "message_sent", node.node_key, {
+              node_type: "send_message",
+              whatsapp_message_id,
+            }),
+          );
+        } catch (err) {
+          pendingLogs.push(
+            logEvent(db, run.id, "error", node.node_key, {
+              reason: "send_text_failed",
+              detail: err instanceof Error ? err.message : String(err),
+            }),
+          );
+          await endRun(db, run.id, "failed", "send_text_failed");
+          return { outcome: "completed" };
         }
-      } catch (err) {
-        // Non-fatal — log + advance. A tag-write failure shouldn't
-        // strand the customer mid-flow.
-        await logEvent(db, run.id, "error", node.node_key, {
-          reason: "set_tag_failed",
-          detail: err instanceof Error ? err.message : String(err),
-        });
+        currentKey = cfg.next_node_key;
+        continue;
       }
-      currentKey = cfg.next_node_key;
-      continue;
-    }
-    if (node.node_type === "send_buttons") {
-      // Same failure contract as send_message / send_media /
-      // collect_input above: log + fail the run. Previously an
-      // exception here (Meta error, or meta-api's length validation —
-      // now reachable via interpolation, see sendButtonsAndSuspend)
-      // escaped to dispatchInboundToFlows' catch, which only
-      // console.error'd and left the run active + stuck on the prior
-      // node with nothing in flow_run_events.
-      try {
-        await sendButtonsAndSuspend(db, run, node);
-      } catch (err) {
-        await logEvent(db, run.id, "error", node.node_key, {
-          reason: "send_buttons_failed",
-          detail: err instanceof Error ? err.message : String(err),
-        });
-        await endRun(db, run.id, "failed", "send_buttons_failed");
+      if (node.node_type === "send_media") {
+        const cfg = node.config as unknown as SendMediaNodeConfig;
+        try {
+          const { whatsapp_message_id } = await engineSendMedia({
+            accountId: run.account_id,
+            userId: run.user_id,
+            conversationId: run.conversation_id!,
+            contactId: run.contact_id!,
+            kind: cfg.media_type,
+            link: cfg.media_url,
+            caption: cfg.caption
+              ? interpolateVars(cfg.caption, run.vars)
+              : undefined,
+            filename: cfg.filename,
+          });
+          pendingLogs.push(
+            logEvent(db, run.id, "message_sent", node.node_key, {
+              node_type: "send_media",
+              media_type: cfg.media_type,
+              whatsapp_message_id,
+            }),
+          );
+        } catch (err) {
+          pendingLogs.push(
+            logEvent(db, run.id, "error", node.node_key, {
+              reason: "send_media_failed",
+              detail: err instanceof Error ? err.message : String(err),
+            }),
+          );
+          await endRun(db, run.id, "failed", "send_media_failed");
+          return { outcome: "completed" };
+        }
+        currentKey = cfg.next_node_key;
+        continue;
+      }
+      if (node.node_type === "collect_input") {
+        // Send the prompt and suspend. Customer's next TEXT reply will
+        // wake us up via handleReplyForActiveRun's collect_input branch.
+        const cfg = node.config as unknown as CollectInputNodeConfig;
+        try {
+          const { whatsapp_message_id } = await engineSendText({
+            accountId: run.account_id,
+            userId: run.user_id,
+            conversationId: run.conversation_id!,
+            contactId: run.contact_id!,
+            text: interpolateVars(cfg.prompt_text, run.vars),
+          });
+          await Promise.all([
+            recordSentPrompt(
+              db,
+              run.id,
+              node.node_key,
+              whatsapp_message_id,
+              { node_type: "collect_input" },
+            ),
+            suspendAtNode(db, run, node.node_key),
+          ]);
+        } catch (err) {
+          pendingLogs.push(
+            logEvent(db, run.id, "error", node.node_key, {
+              reason: "collect_input_prompt_failed",
+              detail: err instanceof Error ? err.message : String(err),
+            }),
+          );
+          await endRun(db, run.id, "failed", "collect_input_prompt_failed");
+          return { outcome: "completed" };
+        }
+        return { outcome: "advanced" };
+      }
+      if (node.node_type === "condition") {
+        const cfg = node.config as unknown as ConditionNodeConfig;
+        let branch: "true" | "false";
+        try {
+          branch = (await evaluateConditionNode(db, run, cfg))
+            ? "true"
+            : "false";
+        } catch (err) {
+          pendingLogs.push(
+            logEvent(db, run.id, "error", node.node_key, {
+              reason: "condition_evaluation_failed",
+              detail: err instanceof Error ? err.message : String(err),
+            }),
+          );
+          await endRun(db, run.id, "failed", "condition_evaluation_failed");
+          return { outcome: "completed" };
+        }
+        currentKey = branch === "true" ? cfg.true_next : cfg.false_next;
+        pendingLogs.push(
+          logEvent(db, run.id, "node_entered", node.node_key, {
+            condition_result: branch,
+            advancing_to: currentKey,
+          }),
+        );
+        continue;
+      }
+      if (node.node_type === "set_tag") {
+        const cfg = node.config as unknown as SetTagNodeConfig;
+        try {
+          if (cfg.mode === "add") {
+            await addContactTagAndDispatch({
+              db,
+              accountId: run.account_id,
+              contactId: run.contact_id!,
+              tagId: cfg.tag_id,
+              context: {
+                conversation_id: run.conversation_id ?? undefined,
+                vars: run.vars,
+              },
+            });
+          } else {
+            await removeContactTag(db, {
+              accountId: run.account_id,
+              contactId: run.contact_id!,
+              tagId: cfg.tag_id,
+            });
+          }
+        } catch (err) {
+          // Non-fatal — log + advance. A tag-write failure shouldn't
+          // strand the customer mid-flow.
+          pendingLogs.push(
+            logEvent(db, run.id, "error", node.node_key, {
+              reason: "set_tag_failed",
+              detail: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        }
+        currentKey = cfg.next_node_key;
+        continue;
+      }
+      if (node.node_type === "send_buttons" || node.node_type === "send_list") {
+        const isButtons = node.node_type === "send_buttons";
+        const failReason = isButtons ? "send_buttons_failed" : "send_list_failed";
+        try {
+          await (isButtons
+            ? sendButtonsAndSuspend(db, run, node)
+            : sendListAndSuspend(db, run, node));
+        } catch (err) {
+          pendingLogs.push(
+            logEvent(db, run.id, "error", node.node_key, {
+              reason: failReason,
+              detail: err instanceof Error ? err.message : String(err),
+            }),
+          );
+          await endRun(db, run.id, "failed", failReason);
+          return { outcome: "completed" };
+        }
+        // Persist the new current_node_key via optimistic UPDATE.
+        await suspendAtNode(db, run, node.node_key);
+        return { outcome: "advanced" };
+      }
+      if (node.node_type === "handoff") {
+        await executeHandoff(db, run, node);
+        return { outcome: "handed_off" };
+      }
+      if (node.node_type === "end") {
+        pendingLogs.push(logEvent(db, run.id, "completed", node.node_key));
+        await endRun(db, run.id, "completed", "end_node");
         return { outcome: "completed" };
       }
-      // Persist the new current_node_key via optimistic UPDATE.
-      const advanced = await advanceCurrentNodeKey(
-        db,
-        run.id,
-        run.current_node_key,
-        node.node_key,
+      // Unknown node type — shouldn't happen given the CHECK constraint.
+      pendingLogs.push(
+        logEvent(db, run.id, "error", node.node_key, {
+          reason: `unknown_node_type:${node.node_type}`,
+        }),
       );
-      if (!advanced) {
-        await logEvent(db, run.id, "error", node.node_key, {
-          reason: "lost_race_during_advance",
-        });
-      }
-      return { outcome: "advanced" };
-    }
-    if (node.node_type === "send_list") {
-      try {
-        await sendListAndSuspend(db, run, node);
-      } catch (err) {
-        await logEvent(db, run.id, "error", node.node_key, {
-          reason: "send_list_failed",
-          detail: err instanceof Error ? err.message : String(err),
-        });
-        await endRun(db, run.id, "failed", "send_list_failed");
-        return { outcome: "completed" };
-      }
-      const advanced = await advanceCurrentNodeKey(
-        db,
-        run.id,
-        run.current_node_key,
-        node.node_key,
-      );
-      if (!advanced) {
-        await logEvent(db, run.id, "error", node.node_key, {
-          reason: "lost_race_during_advance",
-        });
-      }
-      return { outcome: "advanced" };
-    }
-    if (node.node_type === "handoff") {
-      await executeHandoff(db, run, node);
-      return { outcome: "handed_off" };
-    }
-    if (node.node_type === "end") {
-      await logEvent(db, run.id, "completed", node.node_key);
-      await endRun(db, run.id, "completed", "end_node");
+      await endRun(db, run.id, "failed", "unknown_node_type");
       return { outcome: "completed" };
     }
-    // Unknown node type — shouldn't happen given the CHECK constraint.
-    await logEvent(db, run.id, "error", node.node_key, {
-      reason: `unknown_node_type:${node.node_type}`,
-    });
-    await endRun(db, run.id, "failed", "unknown_node_type");
+    // Safety break — log + fail.
+    pendingLogs.push(
+      logEvent(db, run.id, "error", currentKey, {
+        reason: "advance_loop_safety_break",
+      }),
+    );
+    await endRun(db, run.id, "failed", "advance_loop_overflow");
     return { outcome: "completed" };
+  } finally {
+    await Promise.all(pendingLogs);
   }
-  // Safety break — log + fail.
-  await logEvent(db, run.id, "error", currentKey, {
-    reason: "advance_loop_safety_break",
-  });
-  await endRun(db, run.id, "failed", "advance_loop_overflow");
-  return { outcome: "completed" };
 }
 
 /**
@@ -1002,12 +1006,18 @@ export async function dispatchInboundToFlows(
     // starts at INSERT time.
     if (activeRun) {
       ownedRunId = activeRun.id;
-      const dupe = await isDuplicateInbound(
-        db,
-        input.accountId,
-        input.contactId,
-        input.message.meta_message_id,
-      );
+      // Load the flow/nodes concurrently with the duplicate-inbound check so
+      // normal non-duplicate messages pay only one DB round-trip.
+      const [dupe, runFlow, nodes] = await Promise.all([
+        isDuplicateInbound(
+          db,
+          input.accountId,
+          input.contactId,
+          input.message.meta_message_id,
+        ),
+        loadFlow(db, activeRun.flow_id),
+        loadAllNodes(db, activeRun.flow_id),
+      ]);
       if (dupe) {
         return {
           consumed: true,
@@ -1015,12 +1025,6 @@ export async function dispatchInboundToFlows(
           outcome: "duplicate_inbound_ignored",
         };
       }
-      // One SELECT for the whole flow's nodes — advance loop is now
-      // in-memory. See loadAllNodes.
-      const [runFlow, nodes] = await Promise.all([
-        loadFlow(db, activeRun.flow_id),
-        loadAllNodes(db, activeRun.flow_id),
-      ]);
       const now = new Date();
       const closure = closureForActiveRun({
         run: activeRun,
@@ -1079,12 +1083,13 @@ async function handleReplyForActiveRun(
   // table. Length is enough for "did they actually reply?" debugging;
   // for the captured value itself, the `node_entered` event already
   // records `captured_key` + `captured_length` after the var is stored.
-  await logEvent(db, run.id, "reply_received", run.current_node_key, {
-    meta_message_id: message.meta_message_id,
-    reply_kind: message.kind,
-    reply_id: message.kind === "interactive_reply" ? message.reply_id : null,
-    text_length: message.kind === "text" ? message.text.length : null,
-  });
+  const logReply = () =>
+    logEvent(db, run.id, "reply_received", run.current_node_key, {
+      meta_message_id: message.meta_message_id,
+      reply_kind: message.kind,
+      reply_id: message.kind === "interactive_reply" ? message.reply_id : null,
+      text_length: message.kind === "text" ? message.text.length : null,
+    });
 
   const currentNode = nodes.get(run.current_node_key!)!;
 
@@ -1108,21 +1113,31 @@ async function handleReplyForActiveRun(
     const captured = message.text.trim();
     if (captured.length > 0 && cfg.var_key && cfg.next_node_key) {
       const newVars = { ...run.vars, [cfg.var_key]: captured };
-      if (!(await claimReplyTransition(db, run, cfg.next_node_key, { vars: newVars }))) {
+      const [, claimed] = await Promise.all([
+        logReply(),
+        claimReplyTransition(db, run, cfg.next_node_key, { vars: newVars }),
+      ]);
+      if (!claimed) {
         return lostReplyRace(db, run, currentNode.node_key);
       }
       run.vars = newVars;
-      await logEvent(db, run.id, "node_entered", currentNode.node_key, {
-        captured_key: cfg.var_key,
-        captured_length: captured.length,
-      });
-      const outcome = await advanceFromNodeKey(db, run, cfg.next_node_key, nodes);
+      const [, outcome] = await Promise.all([
+        logEvent(db, run.id, "node_entered", currentNode.node_key, {
+          captured_key: cfg.var_key,
+          captured_length: captured.length,
+        }),
+        advanceFromNodeKey(db, run, cfg.next_node_key, nodes),
+      ]);
       return { consumed: true, flow_run_id: run.id, outcome: outcome.outcome };
     }
   }
 
   if (matched) {
-    if (!(await claimReplyTransition(db, run, matched))) {
+    const [, claimed] = await Promise.all([
+      logReply(),
+      claimReplyTransition(db, run, matched),
+    ]);
+    if (!claimed) {
       return lostReplyRace(db, run, currentNode.node_key);
     }
     const outcome = await advanceFromNodeKey(db, run, matched, nodes);
@@ -1138,10 +1153,13 @@ async function handleReplyForActiveRun(
   const newReprompts = run.reprompt_count + 1;
   const action = decideFallback({ policy, reprompt_count: newReprompts });
   if (action.type === "ignore") {
-    await logEvent(db, run.id, "fallback_fired", run.current_node_key, {
-      action: action.type,
-      reprompt_count: newReprompts,
-    });
+    await Promise.all([
+      logReply(),
+      logEvent(db, run.id, "fallback_fired", run.current_node_key, {
+        action: action.type,
+        reprompt_count: newReprompts,
+      }),
+    ]);
     // Don't consume — let automations have a shot at it.
     return { consumed: false, flow_run_id: run.id, outcome: "no_match" };
   }
@@ -1158,7 +1176,11 @@ async function handleReplyForActiveRun(
               ? "fallback_exhausted"
               : "fallback_exhausted_end",
         };
-  if (!(await claimFallbackTransition(db, run, fallbackClaim))) {
+  const [, fallbackClaimed] = await Promise.all([
+    logReply(),
+    claimFallbackTransition(db, run, fallbackClaim),
+  ]);
+  if (!fallbackClaimed) {
     return lostReplyRace(db, run, currentNode.node_key);
   }
   await logEvent(db, run.id, "fallback_fired", currentNode.node_key, {
@@ -1290,29 +1312,25 @@ async function startNewRun(
     return { consumed: false, outcome: "no_match" };
   }
   const run = inserted as FlowRunRow;
-  await logEvent(db, run.id, "started", flow.entry_node_id, {
-    flow_id: flow.id,
-    trigger_type: flow.trigger_type,
-    meta_message_id: input.message.meta_message_id,
-  });
-  // Bump the flow's execution counter — used by the builder UI to
-  // surface "X runs since activation" on the flow card.
-  //
-  // Atomic RPC (migration 012) rather than read-modify-write: two
-  // concurrent webhooks starting runs for different contacts on the
-  // same flow would otherwise both read N and both write N+1, losing
-  // a count. Mirrors the automations engine's use of
-  // `increment_automation_execution_count` (migration 007).
-  const { error: incErr } = await db.rpc("increment_flow_execution_count", {
-    p_flow_id: flow.id,
-  });
+  // Bump the flow's execution counter via atomic RPC (migration 012) and
+  // log `started` concurrently with advancing the entry node so the first
+  // Meta prompt goes out without waiting for two sequential audit writes.
+  const [, { error: incErr }, outcome] = await Promise.all([
+    logEvent(db, run.id, "started", flow.entry_node_id, {
+      flow_id: flow.id,
+      trigger_type: flow.trigger_type,
+      meta_message_id: input.message.meta_message_id,
+    }),
+    db.rpc("increment_flow_execution_count", {
+      p_flow_id: flow.id,
+    }),
+    advanceFromNodeKey(db, run, flow.entry_node_id!, nodes),
+  ]);
   if (incErr) {
     // Non-fatal — the run itself succeeded; only the counter is off.
     console.error("[flows] execution_count rpc error:", incErr.message);
   }
 
-  // Run the advance loop starting from the entry node.
-  const outcome = await advanceFromNodeKey(db, run, flow.entry_node_id!, nodes);
   return {
     consumed: true,
     flow_run_id: run.id,
