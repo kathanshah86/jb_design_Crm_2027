@@ -44,12 +44,17 @@ import { useLocale, useTranslations } from 'next-intl';
 import { planCustomValueWrites } from '@/lib/contacts/custom-value-writes';
 import { contactHandle } from '@/lib/whatsapp/wa-identity';
 import { parseInternationalPhone } from '@/lib/whatsapp/phone-utils';
+import { useCan } from '@/hooks/use-can';
+import { GatedButton } from '@/components/ui/gated-button';
+import { DeleteContactDialog } from '@/components/contacts/delete-contact-dialog';
+import { deleteContactApi } from '@/lib/contacts/delete-contact-api';
 
 interface ContactDetailViewProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   contactId: string | null;
   onUpdated: () => void;
+  onDeleted?: () => void;
 }
 
 export function ContactDetailView({
@@ -57,11 +62,15 @@ export function ContactDetailView({
   onOpenChange,
   contactId,
   onUpdated,
+  onDeleted,
 }: ContactDetailViewProps) {
   const t = useTranslations('Contacts.detailView');
+  const tPage = useTranslations('Contacts.page');
+  const tGate = useTranslations('GatedButton');
   const locale = useLocale();
   const supabase = createClient();
   const { accountId, defaultCurrency } = useAuth();
+  const canEdit = useCan('send-messages');
 
   const [contact, setContact] = useState<Contact | null>(null);
   const [loading, setLoading] = useState(false);
@@ -72,6 +81,8 @@ export function ContactDetailView({
   // find-or-creates the conversation, so no inbound message is required.
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [sendingTemplate, setSendingTemplate] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deletingContact, setDeletingContact] = useState(false);
 
   // Details tab
   const [editName, setEditName] = useState('');
@@ -446,7 +457,7 @@ export function ContactDetailView({
                   </div>
                 </div>
               </div>
-              <div className="mt-3">
+              <div className="mt-3 flex flex-wrap items-center gap-2">
                 <Button
                   size="sm"
                   onClick={() => setTemplatePickerOpen(true)}
@@ -460,6 +471,17 @@ export function ContactDetailView({
                   )}
                   {t('sendTemplateBtn')}
                 </Button>
+                <GatedButton
+                  variant="outline"
+                  size="sm"
+                  canAct={canEdit}
+                  gateReason={tGate('reasons.deleteContacts')}
+                  onClick={() => setDeleteConfirmOpen(true)}
+                  className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                >
+                  <Trash2 className="size-4" />
+                  {t('actions.delete')}
+                </GatedButton>
               </div>
             </SheetHeader>
 
@@ -768,6 +790,28 @@ export function ContactDetailView({
       onOpenChange={setTemplatePickerOpen}
       onSelect={handleSendTemplate}
     />
+    {contact && (
+      <DeleteContactDialog
+        open={deleteConfirmOpen}
+        onOpenChange={setDeleteConfirmOpen}
+        contactName={contact.name || contactHandle(contact)}
+        deleting={deletingContact}
+        onConfirm={async () => {
+          setDeletingContact(true);
+          try {
+            await deleteContactApi(contact.id);
+            toast.success(tPage('toastDeleted'));
+            setDeleteConfirmOpen(false);
+            onOpenChange(false);
+            onDeleted?.();
+          } catch {
+            toast.error(tPage('toastFailedDelete'));
+          } finally {
+            setDeletingContact(false);
+          }
+        }}
+      />
+    )}
     </>
   );
 }

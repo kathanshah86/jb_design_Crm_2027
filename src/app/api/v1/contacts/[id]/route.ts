@@ -1,8 +1,9 @@
 // ============================================================
-// GET   /api/v1/contacts/{id} — read a contact  (scope: contacts:read)
-// PATCH /api/v1/contacts/{id} — update a contact (scope: contacts:write)
+// GET    /api/v1/contacts/{id} — read a contact   (scope: contacts:read)
+// PATCH  /api/v1/contacts/{id} — update a contact (scope: contacts:write)
+// DELETE /api/v1/contacts/{id} — delete a contact (scope: contacts:write)
 //
-// Both are account-scoped: a contact belonging to another account
+// All are account-scoped: a contact belonging to another account
 // returns 404 (never 403 — don't reveal it exists elsewhere).
 // PATCH updates only the fields present in the body; pass `tags` (an
 // array of tag names) to replace the contact's tags.
@@ -10,6 +11,11 @@
 
 import { requireApiKey } from '@/lib/auth/api-context';
 import { ok, fail, toApiErrorResponse } from '@/lib/api/v1/respond';
+import { isUuid } from '@/lib/api/v1/pagination';
+import {
+  ContactDeleteError,
+  deleteContactsForAccount,
+} from '@/lib/contacts/delete-contact';
 import {
   getContactById,
   setContactTags,
@@ -95,6 +101,36 @@ export async function PATCH(
     return ok(contact);
   } catch (err) {
     if (err instanceof ContactError) {
+      return fail(err.status === 400 ? 'bad_request' : 'internal', err.message, err.status);
+    }
+    return toApiErrorResponse(err);
+  }
+}
+
+export async function DELETE(
+  request: Request,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const ctx = await requireApiKey(request, 'contacts:write');
+    const { id } = await params;
+
+    if (!isUuid(id)) {
+      return fail('not_found', 'Contact not found', 404);
+    }
+
+    const { deletedIds } = await deleteContactsForAccount(
+      ctx.supabase,
+      ctx.accountId,
+      [id]
+    );
+    if (deletedIds.length === 0) {
+      return fail('not_found', 'Contact not found', 404);
+    }
+
+    return ok({ id, deleted: true });
+  } catch (err) {
+    if (err instanceof ContactDeleteError) {
       return fail(err.status === 400 ? 'bad_request' : 'internal', err.message, err.status);
     }
     return toApiErrorResponse(err);

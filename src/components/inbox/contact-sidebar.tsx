@@ -16,6 +16,7 @@ import {
   DollarSign,
   StickyNote,
   Plus,
+  Trash2,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -35,15 +36,20 @@ import { useLocale, useTranslations } from "next-intl";
 import { getDateLocale } from "@/i18n/date-locale";
 import { contactHandle } from "@/lib/whatsapp/wa-identity";
 import { addContactTag, deleteContactTag } from "@/lib/contacts/tag-api";
+import { DeleteContactDialog } from "@/components/contacts/delete-contact-dialog";
+import { deleteContactApi } from "@/lib/contacts/delete-contact-api";
 
 interface ContactSidebarProps {
   contact: Contact | null;
+  onContactDeleted?: (contactId: string) => void;
 }
 
-export function ContactSidebar({ contact }: ContactSidebarProps) {
+export function ContactSidebar({ contact, onContactDeleted }: ContactSidebarProps) {
   const tSidebar = useTranslations("Inbox.sidebar");
   const dateLocale = getDateLocale(useLocale());
   const tThread = useTranslations("Inbox.messageThread");
+  const tDetail = useTranslations("Contacts.detailView");
+  const tPage = useTranslations("Contacts.page");
 
   const { accountId, accountRole } = useAuth();
   const canManageContactTags = accountRole ? canSendMessages(accountRole) : false;
@@ -55,6 +61,8 @@ export function ContactSidebar({ contact }: ContactSidebarProps) {
   const [savingTags, setSavingTags] = useState(false);
   const [newNote, setNewNote] = useState("");
   const [addingNote, setAddingNote] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deletingContact, setDeletingContact] = useState(false);
 
   const fetchContactData = useCallback(async () => {
     if (!contact) return;
@@ -397,8 +405,43 @@ export function ContactSidebar({ contact }: ContactSidebarProps) {
               </div>
             </div>
           </div>
+
+          {canManageContactTags && (
+            <>
+              <div className="my-4 border-t border-border" />
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setDeleteConfirmOpen(true)}
+                className="w-full border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {tDetail("actions.delete")}
+              </Button>
+            </>
+          )}
         </div>
       </ScrollArea>
+
+      <DeleteContactDialog
+        open={deleteConfirmOpen}
+        onOpenChange={setDeleteConfirmOpen}
+        contactName={contact.name || contactHandle(contact)}
+        deleting={deletingContact}
+        onConfirm={async () => {
+          setDeletingContact(true);
+          try {
+            await deleteContactApi(contact.id);
+            toast.success(tPage("toastDeleted"));
+            setDeleteConfirmOpen(false);
+            onContactDeleted?.(contact.id);
+          } catch {
+            toast.error(tPage("toastFailedDelete"));
+          } finally {
+            setDeletingContact(false);
+          }
+        }}
+      />
     </div>
   );
 }
