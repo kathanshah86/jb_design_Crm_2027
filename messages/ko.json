@@ -573,7 +573,10 @@
         "size": "BHK / 면적",
         "status": "진행 상태",
         "location": "위치",
-        "notes": "제품 및 세부 정보"
+        "notes": "제품 및 세부 정보",
+        "products": "제품",
+        "contactDetails": "연락처 정보",
+        "additionalDetails": "추가 세부 정보"
       },
       "loading": "연락처를 불러오는 중...",
       "noContactsMatch": "필터와 일치하는 연락처가 없습니다.",

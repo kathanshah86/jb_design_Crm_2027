@@ -573,7 +573,10 @@
         "size": "BHK / Pies²",
         "status": "Estado",
         "location": "Ubicación",
-        "notes": "Productos y detalles"
+        "notes": "Productos y detalles",
+        "products": "Productos",
+        "contactDetails": "Datos de contacto",
+        "additionalDetails": "Detalles adicionales"
       },
       "loading": "Cargando contactos...",
       "noContactsMatch": "Ningún contacto coincide con tus filtros.",

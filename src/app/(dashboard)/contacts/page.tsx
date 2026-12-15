@@ -522,6 +522,14 @@ export default function ContactsPage() {
   const fieldsWithOptions = customFields.filter(
     (f) => (fieldFilterOptions[f.id]?.length ?? 0) > 0,
   );
+  const roleField = customFields.find(
+    (f) => f.field_name.trim().toLowerCase() === 'role',
+  );
+  const selectedRoleValues = roleField ? (selectedFieldFilters[roleField.id] ?? []) : [];
+  const isVendorOnlyView =
+    activeSection === 'leads' &&
+    selectedRoleValues.length === 1 &&
+    selectedRoleValues[0].trim().toLowerCase() === 'vendor';
   const hasActiveFilters =
     search.trim().length > 0 ||
     selectedTagIds.length > 0 ||
@@ -929,25 +937,46 @@ export default function ContactsPage() {
         <Table>
           <TableHeader>
             {activeSection === 'leads' ? (
-              <TableRow className="border-border hover:bg-transparent">
-                <TableHead className="w-10">
-                  <Checkbox
-                    checked={allOnPageSelected}
-                    indeterminate={!allOnPageSelected && someOnPageSelected}
-                    onCheckedChange={toggleSelectAll}
-                    disabled={contacts.length === 0}
-                    aria-label={t('selectAllOnPage')}
-                  />
-                </TableHead>
-                <TableHead className="text-muted-foreground">{t('tableColumns.name')}</TableHead>
-                <TableHead className="text-muted-foreground">{t('leadColumns.role')}</TableHead>
-                <TableHead className="text-muted-foreground">{t('leadColumns.projectType')}</TableHead>
-                <TableHead className="text-muted-foreground hidden sm:table-cell">{t('leadColumns.size')}</TableHead>
-                <TableHead className="text-muted-foreground hidden md:table-cell">{t('leadColumns.status')}</TableHead>
-                <TableHead className="text-muted-foreground hidden md:table-cell">{t('leadColumns.location')}</TableHead>
-                <TableHead className="text-muted-foreground hidden lg:table-cell">{t('leadColumns.notes')}</TableHead>
-                <TableHead className="text-muted-foreground w-12" />
-              </TableRow>
+              isVendorOnlyView ? (
+                <TableRow className="border-border hover:bg-transparent">
+                  <TableHead className="w-10">
+                    <Checkbox
+                      checked={allOnPageSelected}
+                      indeterminate={!allOnPageSelected && someOnPageSelected}
+                      onCheckedChange={toggleSelectAll}
+                      disabled={contacts.length === 0}
+                      aria-label={t('selectAllOnPage')}
+                    />
+                  </TableHead>
+                  <TableHead className="text-muted-foreground">{t('tableColumns.name')}</TableHead>
+                  <TableHead className="text-muted-foreground">{t('leadColumns.role')}</TableHead>
+                  <TableHead className="text-muted-foreground">{t('leadColumns.products')}</TableHead>
+                  <TableHead className="text-muted-foreground hidden sm:table-cell">{t('leadColumns.location')}</TableHead>
+                  <TableHead className="text-muted-foreground hidden md:table-cell">{t('leadColumns.contactDetails')}</TableHead>
+                  <TableHead className="text-muted-foreground hidden md:table-cell">{t('leadColumns.additionalDetails')}</TableHead>
+                  <TableHead className="text-muted-foreground w-12" />
+                </TableRow>
+              ) : (
+                <TableRow className="border-border hover:bg-transparent">
+                  <TableHead className="w-10">
+                    <Checkbox
+                      checked={allOnPageSelected}
+                      indeterminate={!allOnPageSelected && someOnPageSelected}
+                      onCheckedChange={toggleSelectAll}
+                      disabled={contacts.length === 0}
+                      aria-label={t('selectAllOnPage')}
+                    />
+                  </TableHead>
+                  <TableHead className="text-muted-foreground">{t('tableColumns.name')}</TableHead>
+                  <TableHead className="text-muted-foreground">{t('leadColumns.role')}</TableHead>
+                  <TableHead className="text-muted-foreground">{t('leadColumns.projectType')}</TableHead>
+                  <TableHead className="text-muted-foreground hidden sm:table-cell">{t('leadColumns.size')}</TableHead>
+                  <TableHead className="text-muted-foreground hidden md:table-cell">{t('leadColumns.status')}</TableHead>
+                  <TableHead className="text-muted-foreground hidden md:table-cell">{t('leadColumns.location')}</TableHead>
+                  <TableHead className="text-muted-foreground hidden sm:table-cell">{t('leadColumns.notes')}</TableHead>
+                  <TableHead className="text-muted-foreground w-12" />
+                </TableRow>
+              )
             ) : (
               <TableRow className="border-border hover:bg-transparent">
                 <TableHead className="w-10">
@@ -973,7 +1002,7 @@ export default function ContactsPage() {
           <TableBody>
             {loading ? (
               <TableRow className="border-border">
-                <TableCell colSpan={9} className="text-center py-12">
+                <TableCell colSpan={isVendorOnlyView ? 8 : 9} className="text-center py-12">
                   <div className="flex flex-col items-center gap-2">
                     <Loader2 className="size-6 animate-spin text-primary" />
                     <p className="text-sm text-muted-foreground">{t('loading')}</p>
@@ -982,7 +1011,7 @@ export default function ContactsPage() {
               </TableRow>
             ) : contacts.length === 0 ? (
               <TableRow className="border-border">
-                <TableCell colSpan={9} className="text-center py-12">
+                <TableCell colSpan={isVendorOnlyView ? 8 : 9} className="text-center py-12">
                   <div className="flex flex-col items-center gap-2">
                     <Users className="size-8 text-muted-foreground" />
                     <p className="text-sm text-muted-foreground">
@@ -1036,40 +1065,96 @@ export default function ContactsPage() {
                       />
                     </TableCell>
                     {activeSection === 'leads' ? (
-                      <>
-                        <TableCell className="text-foreground font-medium">
-                          <div>
-                            {contact.name || <span className="text-muted-foreground italic">{t('unnamed')}</span>}
-                          </div>
-                          <div className="text-muted-foreground font-mono text-[11px]">
-                            {contact.phone}
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          {role ? (
-                            <span className="inline-flex items-center rounded-full bg-primary/15 text-primary px-2 py-0.5 text-xs font-medium">
-                              {role}
-                            </span>
-                          ) : (
-                            <span className="text-muted-foreground text-xs">-</span>
-                          )}
-                        </TableCell>
-                        <TableCell className="text-sm text-foreground">
-                          {projectType || <span className="text-muted-foreground text-xs">-</span>}
-                        </TableCell>
-                        <TableCell className="hidden sm:table-cell text-sm text-foreground">
-                          {sizeVal || <span className="text-muted-foreground text-xs">-</span>}
-                        </TableCell>
-                        <TableCell className="hidden md:table-cell text-sm text-foreground">
-                          {projectStatus || <span className="text-muted-foreground text-xs">-</span>}
-                        </TableCell>
-                        <TableCell className="hidden md:table-cell text-sm text-foreground">
-                          {location || <span className="text-muted-foreground text-xs">-</span>}
-                        </TableCell>
-                        <TableCell className="hidden lg:table-cell max-w-xs text-xs text-muted-foreground">
-                          {leadNotes.length > 0 ? leadNotes.join(' · ') : '-'}
-                        </TableCell>
-                      </>
+                      isVendorOnlyView ? (
+                        <>
+                          <TableCell className="text-foreground font-medium">
+                            <div>
+                              {contact.name || <span className="text-muted-foreground italic">{t('unnamed')}</span>}
+                            </div>
+                            <div className="text-muted-foreground font-mono text-[11px]">
+                              {contact.phone}
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            {role ? (
+                              <span className="inline-flex items-center rounded-full bg-primary/15 text-primary px-2 py-0.5 text-xs font-medium">
+                                {role}
+                              </span>
+                            ) : (
+                              <span className="text-muted-foreground text-xs">-</span>
+                            )}
+                          </TableCell>
+                          <TableCell className="text-sm text-foreground">
+                            {products || <span className="text-muted-foreground text-xs">-</span>}
+                          </TableCell>
+                          <TableCell className="hidden sm:table-cell text-sm text-foreground">
+                            {location || <span className="text-muted-foreground text-xs">-</span>}
+                          </TableCell>
+                          <TableCell className="hidden md:table-cell text-sm text-foreground">
+                            {contactDetails || <span className="text-muted-foreground text-xs">-</span>}
+                          </TableCell>
+                          <TableCell className="hidden md:table-cell max-w-xs text-xs text-muted-foreground">
+                            {extraDetails || '-'}
+                          </TableCell>
+                        </>
+                      ) : (
+                        <>
+                          <TableCell className="text-foreground font-medium">
+                            <div>
+                              {contact.name || <span className="text-muted-foreground italic">{t('unnamed')}</span>}
+                            </div>
+                            <div className="text-muted-foreground font-mono text-[11px]">
+                              {contact.phone}
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            {role ? (
+                              <span className="inline-flex items-center rounded-full bg-primary/15 text-primary px-2 py-0.5 text-xs font-medium">
+                                {role}
+                              </span>
+                            ) : (
+                              <span className="text-muted-foreground text-xs">-</span>
+                            )}
+                          </TableCell>
+                          <TableCell className="text-sm text-foreground">
+                            {projectType ? (
+                              projectType
+                            ) : role?.toLowerCase() === 'vendor' && products ? (
+                              <span>
+                                <span className="text-xs text-muted-foreground">{t('leadColumns.products')}: </span>
+                                {products}
+                              </span>
+                            ) : (
+                              <span className="text-muted-foreground text-xs">-</span>
+                            )}
+                          </TableCell>
+                          <TableCell className="hidden sm:table-cell text-sm text-foreground">
+                            {sizeVal ? (
+                              sizeVal
+                            ) : role?.toLowerCase() === 'vendor' && contactDetails ? (
+                              <span>
+                                <span className="text-xs text-muted-foreground">{t('leadColumns.contactDetails')}: </span>
+                                {contactDetails}
+                              </span>
+                            ) : (
+                              <span className="text-muted-foreground text-xs">-</span>
+                            )}
+                          </TableCell>
+                          <TableCell className="hidden md:table-cell text-sm text-foreground">
+                            {projectStatus || <span className="text-muted-foreground text-xs">-</span>}
+                          </TableCell>
+                          <TableCell className="hidden md:table-cell text-sm text-foreground">
+                            {location || <span className="text-muted-foreground text-xs">-</span>}
+                          </TableCell>
+                          <TableCell className="hidden sm:table-cell max-w-xs text-xs text-muted-foreground">
+                            {role?.toLowerCase() === 'vendor'
+                              ? (extraDetails || '-')
+                              : leadNotes.length > 0
+                                ? leadNotes.join(' · ')
+                                : '-'}
+                          </TableCell>
+                        </>
+                      )
                     ) : (
                       <>
                         <TableCell className="text-foreground font-medium">

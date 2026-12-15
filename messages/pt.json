@@ -573,7 +573,10 @@
         "size": "BHK / Área",
         "status": "Status",
         "location": "Localização",
-        "notes": "Produtos e detalhes"
+        "notes": "Produtos e detalhes",
+        "products": "Produtos",
+        "contactDetails": "Dados de contato",
+        "additionalDetails": "Detalhes adicionais"
       },
       "loading": "Carregando contatos...",
       "noContactsMatch": "Nenhum contato corresponde aos seus filtros.",

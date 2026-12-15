@@ -573,7 +573,10 @@
         "size": "BHK / Sq. Ft.",
         "status": "Project Status",
         "location": "Location",
-        "notes": "Products & Details"
+        "notes": "Products & Details",
+        "products": "Products",
+        "contactDetails": "Contact Details",
+        "additionalDetails": "Additional Details"
       },
       "loading": "Loading contacts...",
       "noContactsMatch": "No contacts match your filters.",
