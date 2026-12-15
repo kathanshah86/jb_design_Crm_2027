@@ -591,6 +591,19 @@ export function TemplateManager() {
                         </span>
                       )}
                     </div>
+                    {template.header_type === 'image' && template.header_media_url && (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={template.header_media_url}
+                        alt={template.name}
+                        className="max-h-28 rounded-md border border-border object-cover"
+                      />
+                    )}
+                    {template.header_type === 'text' && template.header_content && (
+                      <p className="text-xs font-medium text-foreground">
+                        {template.header_content}
+                      </p>
+                    )}
                     <p className="text-sm text-muted-foreground line-clamp-2">
                       {template.body_text}
                     </p>

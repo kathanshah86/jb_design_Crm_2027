@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { uploadResumableMedia } from './meta-api';
+import { resolveMetaAppId, uploadResumableMedia } from './meta-api';
 
 // Capture the two requests the resumable upload makes.
 const calls: Array<{ url: string; init?: RequestInit }> = [];
@@ -18,6 +18,7 @@ describe('uploadResumableMedia', () => {
   });
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   it('opens a session then uploads the bytes and returns the handle', async () => {
@@ -87,5 +88,39 @@ describe('uploadResumableMedia', () => {
         bytes: new Uint8Array([0]),
       }),
     ).rejects.toThrow(/file handle/);
+  });
+});
+
+describe('resolveMetaAppId', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it('returns META_APP_ID from env without hitting Meta Graph API', async () => {
+    vi.stubEnv('META_APP_ID', '1533465361596202');
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(resolveMetaAppId('tok')).resolves.toBe('1533465361596202');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('falls back to GET /app?fields=id when META_APP_ID is unset', async () => {
+    vi.stubEnv('META_APP_ID', '');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        expect(url).toContain('/app?fields=id');
+        expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer tok');
+        return jsonResponse({ id: '1533465361596202' });
+      }),
+    );
+    await expect(resolveMetaAppId('tok')).resolves.toBe('1533465361596202');
+  });
+
+  it('returns null if Meta Graph API returns non-ok or non-numeric id', async () => {
+    vi.stubEnv('META_APP_ID', '');
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ error: {} }, false, 400)));
+    await expect(resolveMetaAppId('tok')).resolves.toBeNull();
   });
 });

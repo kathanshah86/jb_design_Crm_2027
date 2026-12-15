@@ -258,6 +258,14 @@ export function TemplatePicker({
           <div className="space-y-3">
             <div className="rounded-md border border-border bg-background/50 p-3">
               <p className="mb-1 text-xs text-muted-foreground">{t("preview")}</p>
+              {selected.header_type === "image" && selected.header_media_url && (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={selected.header_media_url}
+                  alt={selected.name}
+                  className="mb-2 max-h-36 rounded-md border border-border object-contain"
+                />
+              )}
               <p className="whitespace-pre-wrap text-sm text-popover-foreground">
                 {renderBodyPreview(selected.body_text, params)}
               </p>

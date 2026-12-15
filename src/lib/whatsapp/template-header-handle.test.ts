@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Stub the Meta resumable upload so the helper is tested in isolation.
+// Stub the Meta resumable upload + app-id lookup so the helper is tested in isolation.
 vi.mock('./meta-api', () => ({
   uploadResumableMedia: vi.fn(async () => ({ handle: 'HANDLE123' })),
+  resolveMetaAppId: vi.fn(async () => process.env.META_APP_ID?.trim() || null),
 }));
 
 // The SSRF guard does a real DNS lookup, so stub it — the fixtures below use

@@ -619,6 +619,31 @@ export async function sendTemplateMessage(
 //
 // See https://developers.facebook.com/docs/graph-api/guides/upload
 
+/**
+ * Resolve the Meta App ID needed for app-scoped endpoints such as
+ * Resumable Upload (`POST /{app_id}/uploads`). Prefers `META_APP_ID`
+ * when configured; otherwise asks Meta's Graph API (`GET /app`) using
+ * the connected WABA access token so media-header templates work out
+ * of the box on deployments where `META_APP_ID` was not manually set.
+ */
+export async function resolveMetaAppId(accessToken: string): Promise<string | null> {
+  const configured = process.env.META_APP_ID?.trim()
+  if (configured) return configured
+
+  if (!accessToken.trim()) return null
+  try {
+    const res = await fetch(`${META_API_BASE}/app?fields=id`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(5_000),
+    })
+    if (!res.ok) return null
+    const data = (await res.json()) as { id?: unknown }
+    return typeof data?.id === 'string' && /^\d+$/.test(data.id) ? data.id : null
+  } catch {
+    return null
+  }
+}
+
 export interface UploadResumableMediaArgs {
   /** Meta App id (env META_APP_ID) — resumable upload is app-scoped. */
   appId: string
