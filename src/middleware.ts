@@ -8,6 +8,14 @@ export async function middleware(request: NextRequest) {
     return supabaseResponse
   }
 
+  // Public API routes authenticate via Bearer API keys and the WhatsApp
+  // webhook verifies Meta's HMAC signature — neither uses Supabase browser
+  // cookies, so skip the redundant auth.getUser() round-trip on every call.
+  const pathname = request.nextUrl.pathname
+  if (pathname.startsWith('/api/v1/') || pathname === '/api/whatsapp/webhook') {
+    return supabaseResponse
+  }
+
   let user = null
 
   if (isSupabaseConfigured()) {

@@ -189,12 +189,18 @@ async function syncContactTags(
   tagNames: string[],
   removeUnrequested: boolean
 ): Promise<void> {
-  const { tagIdByKey } = await resolveImportTagIds(db, {
-    accountId,
-    userId: auditUserId,
-    tagNames,
-    canCreateTags: true,
-  });
+  const [{ tagIdByKey }, { data: current, error: readErr }] = await Promise.all([
+    resolveImportTagIds(db, {
+      accountId,
+      userId: auditUserId,
+      tagNames,
+      canCreateTags: true,
+    }),
+    db.from('contact_tags').select('tag_id').eq('contact_id', contactId),
+  ]);
+  if (readErr) {
+    throw new ContactError('Failed to read contact tags', 500);
+  }
   // Same normalization `resolveImportTagIds` applies to `tagNames`
   // (trim, lowercase, skip empty) so every requested name resolves.
   const desired = new Set<string>();
@@ -210,13 +216,6 @@ async function syncContactTags(
   // failure can never wipe tags that were meant to stay. Every write
   // is error-checked and surfaced as a ContactError (→ 500) instead of
   // being swallowed behind a misleading 200.
-  const { data: current, error: readErr } = await db
-    .from('contact_tags')
-    .select('tag_id')
-    .eq('contact_id', contactId);
-  if (readErr) {
-    throw new ContactError('Failed to read contact tags', 500);
-  }
   const existing = new Set(
     (current ?? []).map((r) => r.tag_id as string)
   );

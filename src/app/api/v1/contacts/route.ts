@@ -10,6 +10,10 @@
 
 import { after } from 'next/server';
 
+// Execute in Mumbai so Indian integrators (Justdial) and nearby Supabase
+// reads don't pay an extra cross-ocean round-trip to US East.
+export const preferredRegion = 'bom1';
+
 import { requireApiKey } from '@/lib/auth/api-context';
 import { ok, okList, fail, toApiErrorResponse } from '@/lib/api/v1/respond';
 import { runAutomationsForTrigger } from '@/lib/automations/engine';
