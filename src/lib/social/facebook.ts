@@ -3,6 +3,8 @@ import { isDeliverableUrl } from '@/lib/webhooks/ssrf';
 const DEFAULT_GRAPH_VERSION = 'v21.0';
 const TOKEN_CACHE_TTL_MS = 60 * 60 * 1000;
 const META_REQUEST_TIMEOUT_MS = 15_000;
+const MIN_FB_SCHEDULE_LEAD_SECONDS = 10 * 60;
+const MAX_FB_SCHEDULE_LEAD_SECONDS = 30 * 24 * 60 * 60;
 
 interface CachedPageToken {
   cacheKey: string;
@@ -18,8 +20,8 @@ export function __resetFacebookTokenCacheForTests(): void {
 }
 
 /**
- * Structured error thrown when Facebook Graph API validation or publishing
- * fails. Never includes raw access tokens.
+ * Structured error thrown when Facebook / Instagram Graph API validation
+ * or publishing fails. Never includes raw access tokens.
  */
 export class FacebookPostError extends Error {
   readonly status: number;
@@ -41,13 +43,13 @@ export class FacebookPostError extends Error {
   }
 }
 
-interface FacebookConfig {
+export interface FacebookConfig {
   pageId: string;
   systemUserToken: string;
   graphVersion: string;
 }
 
-function getFacebookConfig(): FacebookConfig {
+export function getFacebookConfig(): FacebookConfig {
   const pageId = process.env.FB_PAGE_ID?.trim();
   const systemUserToken = process.env.FB_SYSTEM_USER_TOKEN?.trim();
   const graphVersion =
@@ -79,7 +81,7 @@ interface MetaErrorPayload {
   };
 }
 
-async function parseAndThrowMetaError(
+export async function parseAndThrowMetaError(
   response: Response,
   fallbackMessage: string,
 ): Promise<never> {
@@ -97,7 +99,7 @@ async function parseAndThrowMetaError(
   const fbtraceId =
     typeof errObj?.fbtrace_id === 'string' ? errObj.fbtrace_id : undefined;
 
-  console.error('[social/facebook] Meta Graph API error:', {
+  console.error('[social/meta] Meta Graph API error:', {
     httpStatus: response.status,
     type: typeof errObj?.type === 'string' ? errObj.type : undefined,
     code,
@@ -184,31 +186,24 @@ export async function getFacebookPageAccessToken(
 export interface FacebookPublishResult {
   id: string;
   post_id?: string;
+  scheduled?: boolean;
+  scheduled_for?: string;
 }
 
-async function postToFacebookEdge(
-  edge: 'feed' | 'photos',
-  payload: Record<string, string>,
-): Promise<FacebookPublishResult> {
-  const { pageId, graphVersion } = getFacebookConfig();
-  const endpoint = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(pageId)}/${edge}`;
+async function withPageTokenRetry<T>(
+  run: (pageToken: string, config: FacebookConfig) => Promise<Response>,
+  parseSuccess: (json: unknown) => T,
+  fallbackErrorMessage: string,
+): Promise<T> {
+  const config = getFacebookConfig();
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const pageToken = await getFacebookPageAccessToken(attempt > 0);
     let res: Response;
     try {
-      res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...payload,
-          access_token: pageToken,
-        }),
-        signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
-      });
+      res = await run(pageToken, config);
     } catch (err) {
-      console.error('[social/facebook] Publish request failed:', {
-        edge,
+      console.error('[social/facebook] Graph API request failed:', {
         message: err instanceof Error ? err.message : String(err),
       });
       throw new FacebookPostError(
@@ -218,29 +213,12 @@ async function postToFacebookEdge(
     }
 
     if (res.ok) {
-      const data = (await res.json().catch(() => null)) as {
-        id?: unknown;
-        post_id?: unknown;
-      } | null;
-      if (typeof data?.id !== 'string' || !data.id) {
-        throw new FacebookPostError(
-          'Facebook did not return a post ID.',
-          502,
-        );
-      }
-      return {
-        id: data.id,
-        ...(typeof data.post_id === 'string' && data.post_id
-          ? { post_id: data.post_id }
-          : {}),
-      };
+      const json = (await res.json().catch(() => null)) as unknown;
+      return parseSuccess(json);
     }
 
     try {
-      await parseAndThrowMetaError(
-        res,
-        `Facebook post failed (HTTP ${res.status}).`,
-      );
+      await parseAndThrowMetaError(res, fallbackErrorMessage);
     } catch (err) {
       if (
         attempt === 0 &&
@@ -254,10 +232,97 @@ async function postToFacebookEdge(
     }
   }
 
-  throw new FacebookPostError('Facebook post failed.', 502);
+  throw new FacebookPostError(fallbackErrorMessage, 502);
 }
 
-function validateHttpUrl(raw: string, fieldName: string, httpsOnly = false): string {
+/**
+ * Validate and convert an ISO/epoch schedule time into Meta's Unix timestamp
+ * (seconds). Meta's Facebook Page API requires native scheduled posts to be
+ * between 10 minutes and 30 days in the future.
+ */
+export function resolveFacebookScheduleTimestamp(
+  scheduledAt: string | number | Date,
+): { unixSeconds: number; iso: string } {
+  const date =
+    scheduledAt instanceof Date
+      ? scheduledAt
+      : typeof scheduledAt === 'number'
+        ? new Date(scheduledAt < 1e12 ? scheduledAt * 1000 : scheduledAt)
+        : new Date(scheduledAt);
+
+  if (Number.isNaN(date.getTime())) {
+    throw new FacebookPostError(
+      'Invalid scheduled date/time.',
+      400,
+    );
+  }
+
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const unixSeconds = Math.floor(date.getTime() / 1000);
+  const lead = unixSeconds - nowSeconds;
+
+  if (lead < MIN_FB_SCHEDULE_LEAD_SECONDS) {
+    throw new FacebookPostError(
+      'Facebook scheduled time must be at least 10 minutes in the future (or choose Publish Now).',
+      400,
+    );
+  }
+  if (lead > MAX_FB_SCHEDULE_LEAD_SECONDS) {
+    throw new FacebookPostError(
+      'Facebook scheduled time must be within 30 days from now.',
+      400,
+    );
+  }
+
+  return { unixSeconds, iso: new Date(unixSeconds * 1000).toISOString() };
+}
+
+async function postToFacebookEdge(
+  edge: 'feed' | 'photos',
+  payload: Record<string, string | number | boolean>,
+  scheduledFor?: string,
+): Promise<FacebookPublishResult> {
+  return withPageTokenRetry(
+    (pageToken, config) =>
+      fetch(
+        `https://graph.facebook.com/${config.graphVersion}/${encodeURIComponent(config.pageId)}/${edge}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...payload,
+            access_token: pageToken,
+          }),
+          signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
+        },
+      ),
+    (raw) => {
+      const data = raw as { id?: unknown; post_id?: unknown } | null;
+      if (typeof data?.id !== 'string' || !data.id) {
+        throw new FacebookPostError(
+          'Facebook did not return a post ID.',
+          502,
+        );
+      }
+      return {
+        id: data.id,
+        ...(typeof data.post_id === 'string' && data.post_id
+          ? { post_id: data.post_id }
+          : {}),
+        ...(scheduledFor
+          ? { scheduled: true, scheduled_for: scheduledFor }
+          : {}),
+      };
+    },
+    'Facebook post failed.',
+  );
+}
+
+export function validateHttpUrl(
+  raw: string,
+  fieldName: string,
+  httpsOnly = false,
+): string {
   const trimmed = raw.trim();
   let parsed: URL;
   try {
@@ -280,10 +345,12 @@ function validateHttpUrl(raw: string, fieldName: string, httpsOnly = false): str
 export interface PublishFacebookTextArgs {
   message: string;
   link?: string;
+  scheduledAt?: string;
 }
 
 /**
- * Publish a text (or text + link) post to the configured Facebook Page.
+ * Publish (or natively schedule) a text / link post to the configured
+ * Facebook Page.
  */
 export async function publishFacebookTextPost(
   args: PublishFacebookTextArgs,
@@ -293,22 +360,31 @@ export async function publishFacebookTextPost(
     throw new FacebookPostError("'message' is required.", 400);
   }
 
-  const payload: Record<string, string> = { message };
+  const payload: Record<string, string | number | boolean> = { message };
   if (args.link && args.link.trim()) {
     payload.link = validateHttpUrl(args.link, 'link', false);
   }
 
-  return postToFacebookEdge('feed', payload);
+  let scheduledFor: string | undefined;
+  if (args.scheduledAt && args.scheduledAt.trim()) {
+    const sched = resolveFacebookScheduleTimestamp(args.scheduledAt.trim());
+    payload.published = false;
+    payload.scheduled_publish_time = sched.unixSeconds;
+    scheduledFor = sched.iso;
+  }
+
+  return postToFacebookEdge('feed', payload, scheduledFor);
 }
 
 export interface PublishFacebookPhotoArgs {
   imageUrl: string;
   caption?: string;
+  scheduledAt?: string;
 }
 
 /**
- * Publish a photo + optional caption post to the configured Facebook Page
- * using a publicly reachable HTTPS image URL.
+ * Publish (or natively schedule) a photo + optional caption post to the
+ * configured Facebook Page using a publicly reachable HTTPS image URL.
  */
 export async function publishFacebookPhotoPost(
   args: PublishFacebookPhotoArgs,
@@ -326,10 +402,245 @@ export async function publishFacebookPhotoPost(
     );
   }
 
-  const payload: Record<string, string> = { url: validatedUrl };
+  const payload: Record<string, string | number | boolean> = { url: validatedUrl };
   if (args.caption && args.caption.trim()) {
     payload.caption = args.caption.trim();
   }
 
-  return postToFacebookEdge('photos', payload);
+  let scheduledFor: string | undefined;
+  if (args.scheduledAt && args.scheduledAt.trim()) {
+    const sched = resolveFacebookScheduleTimestamp(args.scheduledAt.trim());
+    payload.published = false;
+    payload.scheduled_publish_time = sched.unixSeconds;
+    scheduledFor = sched.iso;
+  }
+
+  return postToFacebookEdge('photos', payload, scheduledFor);
+}
+
+export interface RemoteFacebookPost {
+  id: string;
+  message: string;
+  createdAt?: string;
+  scheduledFor?: string;
+  imageUrl?: string;
+  permalinkUrl?: string;
+  status: 'scheduled' | 'published';
+}
+
+interface RawMetaPostItem {
+  id?: string;
+  message?: string;
+  created_time?: string;
+  scheduled_publish_time?: number;
+  full_picture?: string;
+  permalink_url?: string;
+}
+
+/**
+ * Fetch scheduled and recently published posts directly from the configured
+ * Facebook Page so the CRM queue reflects Meta's live state.
+ */
+export async function listFacebookPagePosts(): Promise<{
+  scheduled: RemoteFacebookPost[];
+  published: RemoteFacebookPost[];
+}> {
+  const fields = 'id,message,created_time,scheduled_publish_time,full_picture,permalink_url';
+  const [schedRaw, pubRaw] = await Promise.all([
+    withPageTokenRetry(
+      (pageToken, config) =>
+        fetch(
+          `https://graph.facebook.com/${config.graphVersion}/${encodeURIComponent(config.pageId)}/scheduled_posts?fields=${fields}&limit=25&access_token=${encodeURIComponent(pageToken)}`,
+          { signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS) },
+        ),
+      (raw) => ((raw as { data?: RawMetaPostItem[] } | null)?.data ?? []),
+      'Failed to load scheduled Facebook posts.',
+    ),
+    withPageTokenRetry(
+      (pageToken, config) =>
+        fetch(
+          `https://graph.facebook.com/${config.graphVersion}/${encodeURIComponent(config.pageId)}/posts?fields=id,message,created_time,full_picture,permalink_url&limit=15&access_token=${encodeURIComponent(pageToken)}`,
+          { signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS) },
+        ),
+      (raw) => ((raw as { data?: RawMetaPostItem[] } | null)?.data ?? []),
+      'Failed to load published Facebook posts.',
+    ),
+  ]);
+
+  const toRemote = (
+    item: RawMetaPostItem,
+    status: 'scheduled' | 'published',
+  ): RemoteFacebookPost | null => {
+    if (!item.id) return null;
+    return {
+      id: item.id,
+      message: item.message ?? '',
+      createdAt: item.created_time,
+      scheduledFor: item.scheduled_publish_time
+        ? new Date(item.scheduled_publish_time * 1000).toISOString()
+        : undefined,
+      imageUrl: item.full_picture,
+      permalinkUrl: item.permalink_url,
+      status,
+    };
+  };
+
+  return {
+    scheduled: schedRaw
+      .map((i) => toRemote(i, 'scheduled'))
+      .filter((i): i is RemoteFacebookPost => i !== null),
+    published: pubRaw
+      .map((i) => toRemote(i, 'published'))
+      .filter((i): i is RemoteFacebookPost => i !== null),
+  };
+}
+
+function validateMetaObjectId(rawId: string): string {
+  const id = rawId.trim();
+  if (!/^\d+(?:_\d+)?$/.test(id)) {
+    throw new FacebookPostError('Invalid Facebook post ID.', 400);
+  }
+  return id;
+}
+
+/** Publish an existing unpublished/scheduled Facebook post immediately. */
+export async function publishFacebookScheduledPostNow(
+  rawPostId: string,
+): Promise<{ success: boolean }> {
+  const postId = validateMetaObjectId(rawPostId);
+  return withPageTokenRetry(
+    (pageToken, config) =>
+      fetch(
+        `https://graph.facebook.com/${config.graphVersion}/${postId}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_published: true, access_token: pageToken }),
+          signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
+        },
+      ),
+    () => ({ success: true }),
+    'Failed to publish scheduled Facebook post.',
+  );
+}
+
+/** Delete/cancel a Facebook post (scheduled or published). */
+export async function deleteFacebookPagePost(
+  rawPostId: string,
+): Promise<{ success: boolean }> {
+  const postId = validateMetaObjectId(rawPostId);
+  return withPageTokenRetry(
+    (pageToken, config) =>
+      fetch(
+        `https://graph.facebook.com/${config.graphVersion}/${postId}?access_token=${encodeURIComponent(pageToken)}`,
+        {
+          method: 'DELETE',
+          signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
+        },
+      ),
+    () => ({ success: true }),
+    'Failed to delete Facebook post.',
+  );
+}
+
+export interface SocialConnectionsStatus {
+  facebook: {
+    connected: boolean;
+    pageId?: string;
+    pageName?: string;
+    error?: string;
+  };
+  instagram: {
+    connected: boolean;
+    accountId?: string;
+    username?: string;
+    missingReason?: string;
+  };
+}
+
+/**
+ * Inspect live connection status for both the configured Facebook Page and
+ * its linked Instagram Business Account.
+ */
+export async function getSocialConnectionsStatus(): Promise<SocialConnectionsStatus> {
+  let config: FacebookConfig;
+  try {
+    config = getFacebookConfig();
+  } catch (err) {
+    return {
+      facebook: {
+        connected: false,
+        error: err instanceof Error ? err.message : 'Not configured',
+      },
+      instagram: {
+        connected: false,
+        missingReason: 'Configure Facebook credentials first.',
+      },
+    };
+  }
+
+  try {
+    const res = await fetch(
+      `https://graph.facebook.com/${config.graphVersion}/${encodeURIComponent(config.pageId)}?fields=id,name,instagram_business_account{id,username}`,
+      {
+        headers: { Authorization: `Bearer ${config.systemUserToken}` },
+        signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
+      },
+    );
+    const data = (await res.json().catch(() => null)) as {
+      id?: string;
+      name?: string;
+      instagram_business_account?: { id?: string; username?: string };
+      error?: { message?: string };
+    } | null;
+
+    if (!res.ok || !data?.id) {
+      return {
+        facebook: {
+          connected: false,
+          pageId: config.pageId,
+          error: data?.error?.message || `HTTP ${res.status}`,
+        },
+        instagram: {
+          connected: false,
+          missingReason: 'Facebook connection check failed.',
+        },
+      };
+    }
+
+    const envIgId = process.env.IG_ACCOUNT_ID?.trim();
+    const linkedIgId = data.instagram_business_account?.id;
+    const igId = envIgId || linkedIgId;
+
+    return {
+      facebook: {
+        connected: true,
+        pageId: data.id,
+        pageName: data.name || 'JB Design',
+      },
+      instagram: igId
+        ? {
+            connected: true,
+            accountId: igId,
+            username: data.instagram_business_account?.username,
+          }
+        : {
+            connected: false,
+            missingReason:
+              'Link your Instagram Business Account to this Facebook Page and grant instagram_basic + instagram_content_publish permissions to your System User token (or set IG_ACCOUNT_ID).',
+          },
+    };
+  } catch (err) {
+    return {
+      facebook: {
+        connected: false,
+        pageId: config.pageId,
+        error: err instanceof Error ? err.message : 'Network error',
+      },
+      instagram: {
+        connected: false,
+        missingReason: 'Unable to reach Meta Graph API.',
+      },
+    };
+  }
 }

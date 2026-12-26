@@ -71,6 +71,7 @@ describe('Facebook Page API routes', () => {
     expect(mocks.publishFacebookTextPost).toHaveBeenCalledWith({
       message: 'New project complete',
       link: 'https://jbdesign.in',
+      scheduledAt: undefined,
     });
     await expect(res.json()).resolves.toEqual({ success: true, id: '1582_1' });
   });
@@ -92,11 +93,35 @@ describe('Facebook Page API routes', () => {
     expect(mocks.publishFacebookPhotoPost).toHaveBeenCalledWith({
       imageUrl: 'https://cdn.example.com/kitchen.jpg',
       caption: 'Modular kitchen',
+      scheduledAt: undefined,
     });
     await expect(res.json()).resolves.toEqual({
       success: true,
       id: 'photo-1',
       post_id: '1582_2',
+    });
+  });
+
+  it('forwards optional scheduled_at timestamp on /post-text and /post-photo', async () => {
+    const scheduledIso = '2026-12-30T10:00:00.000Z';
+    mocks.publishFacebookTextPost.mockResolvedValue({
+      id: '1582_sched',
+      scheduled: true,
+      scheduled_for: scheduledIso,
+    });
+
+    const res = await postText(
+      jsonReq('https://app.test/api/social/facebook/post-text', {
+        message: 'Scheduled post',
+        scheduled_at: scheduledIso,
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    expect(mocks.publishFacebookTextPost).toHaveBeenCalledWith({
+      message: 'Scheduled post',
+      link: undefined,
+      scheduledAt: scheduledIso,
     });
   });
 

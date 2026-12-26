@@ -9,8 +9,10 @@ import {
   FacebookPostError,
   __resetFacebookTokenCacheForTests,
   getFacebookPageAccessToken,
+  listFacebookPagePosts,
   publishFacebookPhotoPost,
   publishFacebookTextPost,
+  resolveFacebookScheduleTimestamp,
 } from './facebook';
 
 function jsonRes(body: unknown, ok = true, status = 200): Response {
@@ -199,5 +201,98 @@ describe('Facebook Page posting service', () => {
     await expect(getFacebookPageAccessToken()).rejects.toBeInstanceOf(
       FacebookPostError,
     );
+  });
+
+  it('validates Meta scheduling window (10 minutes to 30 days)', () => {
+    const now = Date.now();
+    const validTarget = new Date(now + 60 * 60 * 1000).toISOString();
+    const valid = resolveFacebookScheduleTimestamp(validTarget);
+    expect(valid.unixSeconds).toBe(Math.floor(new Date(validTarget).getTime() / 1000));
+
+    expect(() =>
+      resolveFacebookScheduleTimestamp(new Date(now + 2 * 60 * 1000).toISOString()),
+    ).toThrow(/10 minutes/);
+
+    expect(() =>
+      resolveFacebookScheduleTimestamp(new Date(now + 35 * 24 * 60 * 60 * 1000).toISOString()),
+    ).toThrow(/30 days/);
+  });
+
+  it('schedules text posts with published=false and scheduled_publish_time', async () => {
+    const futureIso = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+    const expectedUnix = Math.floor(new Date(futureIso).getTime() / 1000);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes('?fields=access_token')) {
+          return jsonRes({ access_token: 'PAGE_TOKEN_1' });
+        }
+        expect(JSON.parse(init?.body as string)).toEqual({
+          message: 'Scheduled design tip',
+          published: false,
+          scheduled_publish_time: expectedUnix,
+          access_token: 'PAGE_TOKEN_1',
+        });
+        return jsonRes({ id: '1582077818311960_sched_1' });
+      }),
+    );
+
+    const res = await publishFacebookTextPost({
+      message: 'Scheduled design tip',
+      scheduledAt: futureIso,
+    });
+
+    expect(res).toEqual({
+      id: '1582077818311960_sched_1',
+      scheduled: true,
+      scheduled_for: new Date(expectedUnix * 1000).toISOString(),
+    });
+  });
+
+  it('lists scheduled and published Facebook Page posts', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('?fields=access_token')) {
+          return jsonRes({ access_token: 'PAGE_TOKEN_1' });
+        }
+        if (url.includes('/scheduled_posts')) {
+          return jsonRes({
+            data: [
+              {
+                id: '1582_sched',
+                message: 'Upcoming reveal',
+                scheduled_publish_time: 1800000000,
+              },
+            ],
+          });
+        }
+        return jsonRes({
+          data: [
+            {
+              id: '1582_pub',
+              message: 'Live update',
+              created_time: '2026-12-20T10:00:00+0000',
+              permalink_url: 'https://facebook.com/1582_pub',
+            },
+          ],
+        });
+      }),
+    );
+
+    const list = await listFacebookPagePosts();
+    expect(list.scheduled).toHaveLength(1);
+    expect(list.scheduled[0]).toMatchObject({
+      id: '1582_sched',
+      message: 'Upcoming reveal',
+      status: 'scheduled',
+    });
+    expect(list.published).toHaveLength(1);
+    expect(list.published[0]).toMatchObject({
+      id: '1582_pub',
+      message: 'Live update',
+      status: 'published',
+    });
   });
 });

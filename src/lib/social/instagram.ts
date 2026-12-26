@@ -1,0 +1,228 @@
+import { isDeliverableUrl } from '@/lib/webhooks/ssrf';
+import {
+  FacebookPostError,
+  getFacebookConfig,
+  parseAndThrowMetaError,
+  validateHttpUrl,
+} from '@/lib/social/facebook';
+
+const META_REQUEST_TIMEOUT_MS = 15_000;
+const CONTAINER_POLL_INTERVAL_MS = 1_500;
+const CONTAINER_POLL_MAX_ATTEMPTS = 5;
+
+export interface InstagramPublishResult {
+  id: string;
+  permalink?: string;
+}
+
+/**
+ * Resolve the Instagram Business Account ID either from `IG_ACCOUNT_ID` or by
+ * reading `instagram_business_account` off the connected Facebook Page.
+ */
+export async function resolveInstagramAccountId(): Promise<string> {
+  const configured = process.env.IG_ACCOUNT_ID?.trim();
+  if (configured) return configured;
+
+  const { pageId, systemUserToken, graphVersion } = getFacebookConfig();
+  let res: Response;
+  try {
+    res = await fetch(
+      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(pageId)}?fields=instagram_business_account{id,username}`,
+      {
+        headers: { Authorization: `Bearer ${systemUserToken}` },
+        signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
+      },
+    );
+  } catch (err) {
+    console.error('[social/instagram] Failed to reach Meta Graph API:', {
+      message: err instanceof Error ? err.message : String(err),
+    });
+    throw new FacebookPostError('Unable to reach Instagram Graph API.', 502);
+  }
+
+  if (!res.ok) {
+    await parseAndThrowMetaError(
+      res,
+      `Failed to resolve Instagram account (HTTP ${res.status}).`,
+    );
+  }
+
+  const data = (await res.json().catch(() => null)) as {
+    instagram_business_account?: { id?: string };
+  } | null;
+  const igId = data?.instagram_business_account?.id?.trim();
+  if (!igId) {
+    throw new FacebookPostError(
+      'No Instagram Business Account is linked to Facebook Page JB Design (or the System User token needs instagram_basic + instagram_content_publish permissions).',
+      400,
+    );
+  }
+  return igId;
+}
+
+async function waitForInstagramContainerReady(
+  graphVersion: string,
+  creationId: string,
+  accessToken: string,
+): Promise<void> {
+  for (let i = 0; i < CONTAINER_POLL_MAX_ATTEMPTS; i += 1) {
+    const res = await fetch(
+      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(creationId)}?fields=status_code`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
+      },
+    );
+    if (!res.ok) return; // Best-effort status check; proceed to publish call.
+    const data = (await res.json().catch(() => null)) as {
+      status_code?: string;
+    } | null;
+    if (!data?.status_code || data.status_code === 'FINISHED' || data.status_code === 'PUBLISHED') {
+      return;
+    }
+    if (data.status_code === 'ERROR' || data.status_code === 'EXPIRED') {
+      throw new FacebookPostError(
+        `Instagram media container failed with status ${data.status_code}.`,
+        502,
+      );
+    }
+    await new Promise((r) => setTimeout(r, CONTAINER_POLL_INTERVAL_MS));
+  }
+}
+
+export interface PublishInstagramPhotoArgs {
+  imageUrl: string;
+  caption?: string;
+}
+
+/**
+ * Publish a Photo + optional Caption post to the linked Instagram Business
+ * Account using Meta's two-step Container -> Publish API.
+ */
+export async function publishInstagramPhotoPost(
+  args: PublishInstagramPhotoArgs,
+): Promise<InstagramPublishResult> {
+  const rawUrl = args.imageUrl.trim();
+  if (!rawUrl) {
+    throw new FacebookPostError("'image_url' is required for Instagram posts.", 400);
+  }
+
+  const validatedUrl = validateHttpUrl(rawUrl, 'image_url', true);
+  if (!(await isDeliverableUrl(validatedUrl))) {
+    throw new FacebookPostError(
+      "'image_url' must be a publicly reachable HTTPS URL.",
+      400,
+    );
+  }
+
+  const { systemUserToken, graphVersion } = getFacebookConfig();
+  const igUserId = await resolveInstagramAccountId();
+
+  const createPayload: Record<string, string> = {
+    image_url: validatedUrl,
+    access_token: systemUserToken,
+  };
+  if (args.caption && args.caption.trim()) {
+    createPayload.caption = args.caption.trim();
+  }
+
+  let createRes: Response;
+  try {
+    createRes = await fetch(
+      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(igUserId)}/media`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(createPayload),
+        signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
+      },
+    );
+  } catch (err) {
+    console.error('[social/instagram] Media container creation failed:', {
+      message: err instanceof Error ? err.message : String(err),
+    });
+    throw new FacebookPostError('Unable to reach Instagram Graph API.', 502);
+  }
+
+  if (!createRes.ok) {
+    await parseAndThrowMetaError(
+      createRes,
+      'Failed to create Instagram media container.',
+    );
+  }
+
+  const containerData = (await createRes.json().catch(() => null)) as {
+    id?: unknown;
+  } | null;
+  if (typeof containerData?.id !== 'string' || !containerData.id) {
+    throw new FacebookPostError(
+      'Instagram did not return a media container ID.',
+      502,
+    );
+  }
+
+  await waitForInstagramContainerReady(
+    graphVersion,
+    containerData.id,
+    systemUserToken,
+  );
+
+  let publishRes: Response;
+  try {
+    publishRes = await fetch(
+      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(igUserId)}/media_publish`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          creation_id: containerData.id,
+          access_token: systemUserToken,
+        }),
+        signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
+      },
+    );
+  } catch (err) {
+    console.error('[social/instagram] Media publish failed:', {
+      message: err instanceof Error ? err.message : String(err),
+    });
+    throw new FacebookPostError('Unable to reach Instagram Graph API.', 502);
+  }
+
+  if (!publishRes.ok) {
+    await parseAndThrowMetaError(publishRes, 'Failed to publish Instagram post.');
+  }
+
+  const published = (await publishRes.json().catch(() => null)) as {
+    id?: unknown;
+  } | null;
+  if (typeof published?.id !== 'string' || !published.id) {
+    throw new FacebookPostError('Instagram did not return a published media ID.', 502);
+  }
+
+  // Best-effort permalink lookup so the CRM UI can show a direct "View on Instagram" link.
+  let permalink: string | undefined;
+  try {
+    const infoRes = await fetch(
+      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(published.id)}?fields=permalink`,
+      {
+        headers: { Authorization: `Bearer ${systemUserToken}` },
+        signal: AbortSignal.timeout(5_000),
+      },
+    );
+    if (infoRes.ok) {
+      const info = (await infoRes.json().catch(() => null)) as {
+        permalink?: unknown;
+      } | null;
+      if (typeof info?.permalink === 'string' && info.permalink) {
+        permalink = info.permalink;
+      }
+    }
+  } catch {
+    // Non-fatal: the post itself already succeeded.
+  }
+
+  return {
+    id: published.id,
+    ...(permalink ? { permalink } : {}),
+  };
+}

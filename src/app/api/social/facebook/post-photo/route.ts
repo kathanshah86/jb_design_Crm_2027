@@ -11,8 +11,17 @@ export async function POST(request: Request) {
     if (body.caption !== undefined && typeof body.caption !== 'string') {
       throw new FacebookPostError("'caption' must be a string.", 400);
     }
+    if (
+      body.scheduled_at !== undefined &&
+      body.scheduled_at !== null &&
+      typeof body.scheduled_at !== 'string'
+    ) {
+      throw new FacebookPostError("'scheduled_at' must be an ISO timestamp string.", 400);
+    }
     const caption =
       typeof body.caption === 'string' ? body.caption : undefined;
-    return publishFacebookPhotoPost({ imageUrl, caption });
+    const scheduledAt =
+      typeof body.scheduled_at === 'string' ? body.scheduled_at : undefined;
+    return publishFacebookPhotoPost({ imageUrl, caption, scheduledAt });
   });
 }
