@@ -1,14 +1,16 @@
-import { isDeliverableUrl } from '@/lib/webhooks/ssrf';
 import {
   FacebookPostError,
+  MAX_PHOTOS_PER_POST,
   getFacebookConfig,
   parseAndThrowMetaError,
-  validateHttpUrl,
+  validatePhotoUrls,
 } from '@/lib/social/facebook';
 
 const META_REQUEST_TIMEOUT_MS = 15_000;
 const CONTAINER_POLL_INTERVAL_MS = 1_500;
 const CONTAINER_POLL_MAX_ATTEMPTS = 5;
+
+export const MAX_INSTAGRAM_PHOTOS_PER_POST = MAX_PHOTOS_PER_POST;
 
 export interface InstagramPublishResult {
   id: string;
@@ -73,11 +75,15 @@ async function waitForInstagramContainerReady(
         signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
       },
     );
-    if (!res.ok) return; // Best-effort status check; proceed to publish call.
+    if (!res.ok) return;
     const data = (await res.json().catch(() => null)) as {
       status_code?: string;
     } | null;
-    if (!data?.status_code || data.status_code === 'FINISHED' || data.status_code === 'PUBLISHED') {
+    if (
+      !data?.status_code ||
+      data.status_code === 'FINISHED' ||
+      data.status_code === 'PUBLISHED'
+    ) {
       return;
     }
     if (data.status_code === 'ERROR' || data.status_code === 'EXPIRED') {
@@ -90,50 +96,24 @@ async function waitForInstagramContainerReady(
   }
 }
 
-export interface PublishInstagramPhotoArgs {
-  imageUrl: string;
-  caption?: string;
-}
-
-/**
- * Publish a Photo + optional Caption post to the linked Instagram Business
- * Account using Meta's two-step Container -> Publish API.
- */
-export async function publishInstagramPhotoPost(
-  args: PublishInstagramPhotoArgs,
-): Promise<InstagramPublishResult> {
-  const rawUrl = args.imageUrl.trim();
-  if (!rawUrl) {
-    throw new FacebookPostError("'image_url' is required for Instagram posts.", 400);
-  }
-
-  const validatedUrl = validateHttpUrl(rawUrl, 'image_url', true);
-  if (!(await isDeliverableUrl(validatedUrl))) {
-    throw new FacebookPostError(
-      "'image_url' must be a publicly reachable HTTPS URL.",
-      400,
-    );
-  }
-
-  const { systemUserToken, graphVersion } = getFacebookConfig();
-  const igUserId = await resolveInstagramAccountId();
-
-  const createPayload: Record<string, string> = {
-    image_url: validatedUrl,
-    access_token: systemUserToken,
-  };
-  if (args.caption && args.caption.trim()) {
-    createPayload.caption = args.caption.trim();
-  }
-
+async function createInstagramMediaContainer(args: {
+  graphVersion: string;
+  igUserId: string;
+  accessToken: string;
+  payload: Record<string, unknown>;
+  fallbackError: string;
+}): Promise<string> {
   let createRes: Response;
   try {
     createRes = await fetch(
-      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(igUserId)}/media`,
+      `https://graph.facebook.com/${args.graphVersion}/${encodeURIComponent(args.igUserId)}/media`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(createPayload),
+        body: JSON.stringify({
+          ...args.payload,
+          access_token: args.accessToken,
+        }),
         signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
       },
     );
@@ -145,10 +125,7 @@ export async function publishInstagramPhotoPost(
   }
 
   if (!createRes.ok) {
-    await parseAndThrowMetaError(
-      createRes,
-      'Failed to create Instagram media container.',
-    );
+    await parseAndThrowMetaError(createRes, args.fallbackError);
   }
 
   const containerData = (await createRes.json().catch(() => null)) as {
@@ -162,21 +139,29 @@ export async function publishInstagramPhotoPost(
   }
 
   await waitForInstagramContainerReady(
-    graphVersion,
+    args.graphVersion,
     containerData.id,
-    systemUserToken,
+    args.accessToken,
   );
+  return containerData.id;
+}
 
+async function publishInstagramContainer(args: {
+  graphVersion: string;
+  igUserId: string;
+  accessToken: string;
+  creationId: string;
+}): Promise<InstagramPublishResult> {
   let publishRes: Response;
   try {
     publishRes = await fetch(
-      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(igUserId)}/media_publish`,
+      `https://graph.facebook.com/${args.graphVersion}/${encodeURIComponent(args.igUserId)}/media_publish`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          creation_id: containerData.id,
-          access_token: systemUserToken,
+          creation_id: args.creationId,
+          access_token: args.accessToken,
         }),
         signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
       },
@@ -189,23 +174,28 @@ export async function publishInstagramPhotoPost(
   }
 
   if (!publishRes.ok) {
-    await parseAndThrowMetaError(publishRes, 'Failed to publish Instagram post.');
+    await parseAndThrowMetaError(
+      publishRes,
+      'Failed to publish Instagram post.',
+    );
   }
 
   const published = (await publishRes.json().catch(() => null)) as {
     id?: unknown;
   } | null;
   if (typeof published?.id !== 'string' || !published.id) {
-    throw new FacebookPostError('Instagram did not return a published media ID.', 502);
+    throw new FacebookPostError(
+      'Instagram did not return a published media ID.',
+      502,
+    );
   }
 
-  // Best-effort permalink lookup so the CRM UI can show a direct "View on Instagram" link.
   let permalink: string | undefined;
   try {
     const infoRes = await fetch(
-      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(published.id)}?fields=permalink`,
+      `https://graph.facebook.com/${args.graphVersion}/${encodeURIComponent(published.id)}?fields=permalink`,
       {
-        headers: { Authorization: `Bearer ${systemUserToken}` },
+        headers: { Authorization: `Bearer ${args.accessToken}` },
         signal: AbortSignal.timeout(5_000),
       },
     );
@@ -218,11 +208,102 @@ export async function publishInstagramPhotoPost(
       }
     }
   } catch {
-    // Non-fatal: the post itself already succeeded.
+    // Optional metadata
   }
 
-  return {
-    id: published.id,
-    ...(permalink ? { permalink } : {}),
+  return { id: published.id, ...(permalink ? { permalink } : {}) };
+}
+
+export interface PublishInstagramPhotoArgs {
+  imageUrl: string;
+  caption?: string;
+}
+
+export interface PublishInstagramMultiPhotoArgs {
+  imageUrls: string[];
+  caption?: string;
+}
+
+/**
+ * Publish 1 to 10 photos in a single Instagram post.
+ * A single image uses a standard image container; 2–10 images create a
+ * `CAROUSEL` container referencing child item containers.
+ */
+export async function publishInstagramMultiPhotoPost(
+  args: PublishInstagramMultiPhotoArgs,
+): Promise<InstagramPublishResult> {
+  const validatedUrls = await validatePhotoUrls(
+    args.imageUrls,
+    MAX_INSTAGRAM_PHOTOS_PER_POST,
+  );
+  const { systemUserToken, graphVersion } = getFacebookConfig();
+  const igUserId = await resolveInstagramAccountId();
+  const trimmedCaption = args.caption?.trim();
+
+  if (validatedUrls.length === 1) {
+    const payload: Record<string, unknown> = { image_url: validatedUrls[0] };
+    if (trimmedCaption) payload.caption = trimmedCaption;
+    const creationId = await createInstagramMediaContainer({
+      graphVersion,
+      igUserId,
+      accessToken: systemUserToken,
+      payload,
+      fallbackError: 'Failed to create Instagram media container.',
+    });
+    return publishInstagramContainer({
+      graphVersion,
+      igUserId,
+      accessToken: systemUserToken,
+      creationId,
+    });
+  }
+
+  const childIds: string[] = [];
+  for (const url of validatedUrls) {
+    const childId = await createInstagramMediaContainer({
+      graphVersion,
+      igUserId,
+      accessToken: systemUserToken,
+      payload: { image_url: url, is_carousel_item: true },
+      fallbackError: 'Failed to create Instagram carousel item container.',
+    });
+    childIds.push(childId);
+  }
+
+  const carouselPayload: Record<string, unknown> = {
+    media_type: 'CAROUSEL',
+    children: childIds,
   };
+  if (trimmedCaption) carouselPayload.caption = trimmedCaption;
+
+  const carouselId = await createInstagramMediaContainer({
+    graphVersion,
+    igUserId,
+    accessToken: systemUserToken,
+    payload: carouselPayload,
+    fallbackError: 'Failed to create Instagram carousel container.',
+  });
+
+  return publishInstagramContainer({
+    graphVersion,
+    igUserId,
+    accessToken: systemUserToken,
+    creationId: carouselId,
+  });
+}
+
+/**
+ * Publish a Photo + optional Caption post to the linked Instagram Business
+ * Account using Meta's two-step Container -> Publish API.
+ */
+export async function publishInstagramPhotoPost(
+  args: PublishInstagramPhotoArgs,
+): Promise<InstagramPublishResult> {
+  if (!args.imageUrl.trim()) {
+    throw new FacebookPostError("'image_url' is required for Instagram posts.", 400);
+  }
+  return publishInstagramMultiPhotoPost({
+    imageUrls: [args.imageUrl],
+    caption: args.caption,
+  });
 }

@@ -1,13 +1,14 @@
 import { handleFacebookPostRequest } from '@/lib/social/facebook-route';
 import {
   FacebookPostError,
+  publishFacebookMultiPhotoPost,
   publishFacebookPhotoPost,
 } from '@/lib/social/facebook';
+import { parseRequestImageUrls } from '@/lib/social/photo-helpers';
 
 export async function POST(request: Request) {
   return handleFacebookPostRequest(request, async (body) => {
-    const imageUrl =
-      typeof body.image_url === 'string' ? body.image_url : '';
+    const imageUrls = parseRequestImageUrls(body.image_urls, body.image_url);
     if (body.caption !== undefined && typeof body.caption !== 'string') {
       throw new FacebookPostError("'caption' must be a string.", 400);
     }
@@ -22,6 +23,14 @@ export async function POST(request: Request) {
       typeof body.caption === 'string' ? body.caption : undefined;
     const scheduledAt =
       typeof body.scheduled_at === 'string' ? body.scheduled_at : undefined;
-    return publishFacebookPhotoPost({ imageUrl, caption, scheduledAt });
+
+    if (imageUrls.length > 1) {
+      return publishFacebookMultiPhotoPost({ imageUrls, caption, scheduledAt });
+    }
+    return publishFacebookPhotoPost({
+      imageUrl: imageUrls[0] ?? '',
+      caption,
+      scheduledAt,
+    });
   });
 }

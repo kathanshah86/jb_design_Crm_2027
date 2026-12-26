@@ -1,12 +1,17 @@
 import { timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/flows/admin-client';
-import { publishInstagramPhotoPost } from '@/lib/social/instagram';
+import {
+  publishInstagramMultiPhotoPost,
+  publishInstagramPhotoPost,
+} from '@/lib/social/instagram';
 import {
   FacebookPostError,
+  publishFacebookMultiPhotoPost,
   publishFacebookPhotoPost,
   publishFacebookTextPost,
 } from '@/lib/social/facebook';
+import { extractStoredImageUrls } from '@/lib/social/photo-helpers';
 
 function isAuthorizedCron(request: Request): { ok: boolean; configured: boolean } {
   const automationSecret = process.env.AUTOMATION_CRON_SECRET?.trim();
@@ -82,18 +87,31 @@ export async function GET(request: Request) {
       let metaPostId = '';
       let permalinkUrl: string | null = null;
 
+      const storedUrls = extractStoredImageUrls(row);
       if (row.platform === 'instagram') {
-        const res = await publishInstagramPhotoPost({
-          imageUrl: (row.image_url as string) ?? '',
-          caption: (row.message as string | null) ?? undefined,
-        });
+        const res =
+          storedUrls.length > 1
+            ? await publishInstagramMultiPhotoPost({
+                imageUrls: storedUrls,
+                caption: (row.message as string | null) ?? undefined,
+              })
+            : await publishInstagramPhotoPost({
+                imageUrl: storedUrls[0] ?? '',
+                caption: (row.message as string | null) ?? undefined,
+              });
         metaPostId = res.id;
         permalinkUrl = res.permalink ?? null;
       } else if (row.post_type === 'photo') {
-        const res = await publishFacebookPhotoPost({
-          imageUrl: (row.image_url as string) ?? '',
-          caption: (row.message as string | null) ?? undefined,
-        });
+        const res =
+          storedUrls.length > 1
+            ? await publishFacebookMultiPhotoPost({
+                imageUrls: storedUrls,
+                caption: (row.message as string | null) ?? undefined,
+              })
+            : await publishFacebookPhotoPost({
+                imageUrl: storedUrls[0] ?? '',
+                caption: (row.message as string | null) ?? undefined,
+              });
         metaPostId = res.post_id || res.id;
       } else {
         const res = await publishFacebookTextPost({

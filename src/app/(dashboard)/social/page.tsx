@@ -5,6 +5,8 @@ import { useTranslations } from "next-intl";
 import {
   Calendar,
   Camera,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   ExternalLink,
   Image as ImageIcon,
@@ -17,6 +19,7 @@ import {
   Upload,
   AlertCircle,
   CheckCircle2,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -47,7 +50,8 @@ interface DraftPost {
   mode: PostMode;
   message: string;
   link: string;
-  imageUrl: string;
+  imageUrls: string[];
+  pendingUrlInput: string;
   caption: string;
   timing: TimingMode;
   scheduleDate: string;
@@ -76,6 +80,7 @@ interface RemoteFacebookPost {
   createdAt?: string;
   scheduledFor?: string;
   imageUrl?: string;
+  imageUrls?: string[];
   permalinkUrl?: string;
   status: "scheduled" | "published";
 }
@@ -87,6 +92,7 @@ interface CrmSocialPostRow {
   message: string | null;
   link_url: string | null;
   image_url: string | null;
+  image_urls?: string[] | null;
   status: "scheduled" | "published" | "failed";
   scheduled_for: string | null;
   published_at: string | null;
@@ -116,6 +122,7 @@ interface QueueDisplayItem {
   status: "scheduled" | "published" | "failed";
   message: string;
   imageUrl?: string;
+  imageUrls?: string[];
   permalinkUrl?: string;
   scheduledFor?: string;
   publishedAt?: string;
@@ -130,6 +137,28 @@ const ALLOWED_IMAGE_TYPES = new Set([
 ]);
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_BATCH_POSTS = 20;
+const MAX_PHOTOS_PER_POST = 10;
+
+function extractCrmRowImageUrls(row: CrmSocialPostRow): string[] {
+  if (Array.isArray(row.image_urls) && row.image_urls.length > 0) {
+    return row.image_urls.filter((u): u is string => typeof u === "string" && u.trim().length > 0);
+  }
+  if (row.image_url?.trim()) {
+    const raw = row.image_url.trim();
+    if (raw.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          return parsed.filter((u): u is string => typeof u === "string" && u.trim().length > 0);
+        }
+      } catch {
+        // Treat as normal URL string
+      }
+    }
+    return [raw];
+  }
+  return [];
+}
 
 function pad2(value: number): string {
   return String(value).padStart(2, "0");
@@ -164,7 +193,8 @@ function createEmptyDraft(overrides?: Partial<DraftPost>): DraftPost {
     mode: "text",
     message: "",
     link: "",
-    imageUrl: "",
+    imageUrls: [],
+    pendingUrlInput: "",
     caption: "",
     timing: "now",
     scheduleDate: tomorrow.date,
@@ -332,26 +362,61 @@ export default function SocialPostsPage() {
     });
   };
 
-  const handleImageFileSelected = async (localId: string, file: File | undefined) => {
-    if (!file) return;
-    if (!ALLOWED_IMAGE_TYPES.has(file.type.toLowerCase())) {
-      toast.error(t("toastInvalidImage"));
-      return;
-    }
-    if (file.size > MAX_IMAGE_BYTES) {
-      toast.error(
-        t("toastImageTooLarge", {
-          size: (file.size / (1024 * 1024)).toFixed(1),
-          max: "5",
-        }),
-      );
+  const handleImageFilesSelected = async (
+    localId: string,
+    fileList: FileList | null,
+  ) => {
+    if (!fileList || fileList.length === 0) return;
+    const currentDraft = drafts.find((d) => d.localId === localId);
+    const existingCount = currentDraft?.imageUrls.length ?? 0;
+    const remainingSlots = MAX_PHOTOS_PER_POST - existingCount;
+    if (remainingSlots <= 0) {
+      toast.error(t("toastPhotoLimitReached", { max: MAX_PHOTOS_PER_POST }));
       return;
     }
 
+    const files = Array.from(fileList);
+    if (files.length > remainingSlots) {
+      toast.warning(t("toastPhotoLimitReached", { max: MAX_PHOTOS_PER_POST }));
+    }
+
+    const validFiles: File[] = [];
+    for (const file of files.slice(0, remainingSlots)) {
+      if (!ALLOWED_IMAGE_TYPES.has(file.type.toLowerCase())) {
+        toast.error(t("toastInvalidImage"));
+        continue;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        toast.error(
+          t("toastImageTooLarge", {
+            size: (file.size / (1024 * 1024)).toFixed(1),
+            max: "5",
+          }),
+        );
+        continue;
+      }
+      validFiles.push(file);
+    }
+
+    if (validFiles.length === 0) return;
+
     updateDraft(localId, { uploading: true });
     try {
-      const { publicUrl } = await uploadAccountMedia("chat-media", file);
-      updateDraft(localId, { imageUrl: publicUrl, uploading: false });
+      const uploadedUrls: string[] = [];
+      for (const file of validFiles) {
+        const { publicUrl } = await uploadAccountMedia("chat-media", file);
+        uploadedUrls.push(publicUrl);
+      }
+      setDrafts((prev) =>
+        prev.map((d) => {
+          if (d.localId !== localId) return d;
+          const combined = [...d.imageUrls, ...uploadedUrls].slice(
+            0,
+            MAX_PHOTOS_PER_POST,
+          );
+          return { ...d, imageUrls: combined, uploading: false };
+        }),
+      );
       toast.success(t("toastUploadSuccess"));
     } catch (err) {
       updateDraft(localId, { uploading: false });
@@ -359,9 +424,74 @@ export default function SocialPostsPage() {
     }
   };
 
+  const handleAddPhotoUrl = (localId: string) => {
+    const draft = drafts.find((d) => d.localId === localId);
+    if (!draft) return;
+    if (draft.imageUrls.length >= MAX_PHOTOS_PER_POST) {
+      toast.error(t("toastPhotoLimitReached", { max: MAX_PHOTOS_PER_POST }));
+      return;
+    }
+    const raw = draft.pendingUrlInput.trim();
+    if (!raw) return;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== "https:") {
+        toast.error(t("toastInvalidPhotoUrl"));
+        return;
+      }
+    } catch {
+      toast.error(t("toastInvalidPhotoUrl"));
+      return;
+    }
+    updateDraft(localId, {
+      imageUrls: [...draft.imageUrls, raw],
+      pendingUrlInput: "",
+    });
+  };
+
+  const handleRemovePhotoAt = (localId: string, photoIndex: number) => {
+    setDrafts((prev) =>
+      prev.map((d) =>
+        d.localId === localId
+          ? {
+              ...d,
+              imageUrls: d.imageUrls.filter((_, idx) => idx !== photoIndex),
+            }
+          : d,
+      ),
+    );
+  };
+
+  const handleMovePhoto = (
+    localId: string,
+    fromIndex: number,
+    delta: -1 | 1,
+  ) => {
+    setDrafts((prev) =>
+      prev.map((d) => {
+        if (d.localId !== localId) return d;
+        const toIndex = fromIndex + delta;
+        if (toIndex < 0 || toIndex >= d.imageUrls.length) return d;
+        const copy = [...d.imageUrls];
+        const [moved] = copy.splice(fromIndex, 1);
+        copy.splice(toIndex, 0, moved);
+        return { ...d, imageUrls: copy };
+      }),
+    );
+  };
+
   const handleSubmitBatch = async () => {
-    for (let i = 0; i < drafts.length; i += 1) {
-      const d = drafts[i];
+    const resolvedItems = drafts.map((d) => {
+      const extraUrl = d.pendingUrlInput.trim();
+      const urls =
+        extraUrl && extraUrl.startsWith("https://")
+          ? [...d.imageUrls, extraUrl]
+          : d.imageUrls;
+      return { draft: d, urls };
+    });
+
+    for (let i = 0; i < resolvedItems.length; i += 1) {
+      const { draft: d, urls } = resolvedItems[i];
       const num = i + 1;
       if (d.platforms.length === 0) {
         toast.error(t("toastNoPlatform", { num }));
@@ -371,9 +501,19 @@ export default function SocialPostsPage() {
         toast.error(t("toastMessageRequired", { num }));
         return;
       }
-      if (d.mode === "photo" && !d.imageUrl.trim()) {
-        toast.error(t("toastImageRequired", { num }));
-        return;
+      if (d.mode === "photo") {
+        if (d.pendingUrlInput.trim() && !d.pendingUrlInput.trim().startsWith("https://")) {
+          toast.error(t("toastInvalidPhotoUrl"));
+          return;
+        }
+        if (urls.length === 0) {
+          toast.error(t("toastImageRequired", { num }));
+          return;
+        }
+        if (urls.length > MAX_PHOTOS_PER_POST) {
+          toast.error(t("toastPhotoLimitReached", { max: MAX_PHOTOS_PER_POST }));
+          return;
+        }
       }
       if (d.timing === "schedule") {
         const iso = combineScheduleIso(d.scheduleDate, d.scheduleTime);
@@ -388,12 +528,13 @@ export default function SocialPostsPage() {
     setLastResults(null);
     try {
       const payload = {
-        items: drafts.map((d) => ({
+        items: resolvedItems.map(({ draft: d, urls }) => ({
           platforms: d.platforms,
           mode: d.mode,
           message: d.mode === "text" ? d.message.trim() : undefined,
           link: d.mode === "text" && d.link.trim() ? d.link.trim() : undefined,
-          image_url: d.mode === "photo" ? d.imageUrl.trim() : undefined,
+          image_url: d.mode === "photo" ? urls[0] : undefined,
+          image_urls: d.mode === "photo" ? urls : undefined,
           caption: d.mode === "photo" && d.caption.trim() ? d.caption.trim() : undefined,
           scheduled_at:
             d.timing === "schedule"
@@ -501,66 +642,92 @@ export default function SocialPostsPage() {
     ]);
 
     const scheduled: QueueDisplayItem[] = [
-      ...fbScheduled.map((p) => ({
-        key: `fb-sched-${p.id}`,
-        source: "facebook" as const,
-        actionId: p.id,
-        platform: "facebook" as const,
-        status: "scheduled" as const,
-        message: p.message,
-        imageUrl: p.imageUrl,
-        permalinkUrl: p.permalinkUrl,
-        scheduledFor: p.scheduledFor,
-      })),
+      ...fbScheduled.map((p) => {
+        const urls =
+          p.imageUrls && p.imageUrls.length > 0
+            ? p.imageUrls
+            : p.imageUrl
+              ? [p.imageUrl]
+              : [];
+        return {
+          key: `fb-sched-${p.id}`,
+          source: "facebook" as const,
+          actionId: p.id,
+          platform: "facebook" as const,
+          status: "scheduled" as const,
+          message: p.message,
+          imageUrl: urls[0],
+          imageUrls: urls,
+          permalinkUrl: p.permalinkUrl,
+          scheduledFor: p.scheduledFor,
+        };
+      }),
       ...crmQueue
         .filter(
           (row) =>
             (row.status === "scheduled" || row.status === "failed") &&
             (!row.meta_post_id || !fbIds.has(row.meta_post_id)),
         )
-        .map((row) => ({
-          key: `crm-${row.id}`,
-          source: "crm" as const,
-          actionId: row.id,
-          platform: row.platform,
-          status: row.status,
-          message: row.message ?? "",
-          imageUrl: row.image_url ?? undefined,
-          permalinkUrl: row.permalink_url ?? undefined,
-          scheduledFor: row.scheduled_for ?? undefined,
-          errorMessage: row.error_message ?? undefined,
-        })),
+        .map((row) => {
+          const urls = extractCrmRowImageUrls(row);
+          return {
+            key: `crm-${row.id}`,
+            source: "crm" as const,
+            actionId: row.id,
+            platform: row.platform,
+            status: row.status,
+            message: row.message ?? "",
+            imageUrl: urls[0],
+            imageUrls: urls,
+            permalinkUrl: row.permalink_url ?? undefined,
+            scheduledFor: row.scheduled_for ?? undefined,
+            errorMessage: row.error_message ?? undefined,
+          };
+        }),
     ];
 
     const published: QueueDisplayItem[] = [
-      ...fbPublished.map((p) => ({
-        key: `fb-pub-${p.id}`,
-        source: "facebook" as const,
-        actionId: p.id,
-        platform: "facebook" as const,
-        status: "published" as const,
-        message: p.message,
-        imageUrl: p.imageUrl,
-        permalinkUrl: p.permalinkUrl,
-        publishedAt: p.createdAt,
-      })),
+      ...fbPublished.map((p) => {
+        const urls =
+          p.imageUrls && p.imageUrls.length > 0
+            ? p.imageUrls
+            : p.imageUrl
+              ? [p.imageUrl]
+              : [];
+        return {
+          key: `fb-pub-${p.id}`,
+          source: "facebook" as const,
+          actionId: p.id,
+          platform: "facebook" as const,
+          status: "published" as const,
+          message: p.message,
+          imageUrl: urls[0],
+          imageUrls: urls,
+          permalinkUrl: p.permalinkUrl,
+          publishedAt: p.createdAt,
+        };
+      }),
       ...crmQueue
         .filter(
           (row) =>
             row.status === "published" &&
             (!row.meta_post_id || !fbIds.has(row.meta_post_id)),
         )
-        .map((row) => ({
-          key: `crm-${row.id}`,
-          source: "crm" as const,
-          actionId: row.id,
-          platform: row.platform,
-          status: "published" as const,
-          message: row.message ?? "",
-          imageUrl: row.image_url ?? undefined,
-          permalinkUrl: row.permalink_url ?? undefined,
-          publishedAt: row.published_at ?? row.created_at,
-        })),
+        .map((row) => {
+          const urls = extractCrmRowImageUrls(row);
+          return {
+            key: `crm-${row.id}`,
+            source: "crm" as const,
+            actionId: row.id,
+            platform: row.platform,
+            status: "published" as const,
+            message: row.message ?? "",
+            imageUrl: urls[0],
+            imageUrls: urls,
+            permalinkUrl: row.permalink_url ?? undefined,
+            publishedAt: row.published_at ?? row.created_at,
+          };
+        }),
     ];
 
     return { scheduledItems: scheduled, publishedItems: published };
@@ -728,26 +895,39 @@ export default function SocialPostsPage() {
                   </TabsContent>
 
                   <TabsContent value="photo" className="mt-4 space-y-4">
-                    <div className="space-y-2">
-                      <Label>{t("imageLabel")}</Label>
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <Label>{t("imageLabel")}</Label>
+                        <Badge variant="outline">
+                          {t("photosCountBadge", {
+                            count: draft.imageUrls.length,
+                            max: MAX_PHOTOS_PER_POST,
+                          })}
+                        </Badge>
+                      </div>
                       <div className="flex flex-col gap-2 sm:flex-row">
                         <input
                           ref={(el) => {
                             fileInputRefs.current[draft.localId] = el;
                           }}
                           type="file"
+                          multiple
                           accept="image/png,image/jpeg,image/webp"
                           className="hidden"
                           onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            e.target.value = "";
-                            void handleImageFileSelected(draft.localId, f);
+                            const files = e.target.files;
+                            void handleImageFilesSelected(draft.localId, files).finally(() => {
+                              e.target.value = "";
+                            });
                           }}
                         />
                         <Button
                           type="button"
                           variant="outline"
-                          disabled={isUploading}
+                          disabled={
+                            isUploading ||
+                            draft.imageUrls.length >= MAX_PHOTOS_PER_POST
+                          }
                           onClick={() =>
                             fileInputRefs.current[draft.localId]?.click()
                           }
@@ -759,29 +939,106 @@ export default function SocialPostsPage() {
                           )}
                           {isUploading ? t("uploading") : t("uploadPhoto")}
                         </Button>
-                        <Input
-                          type="url"
-                          value={draft.imageUrl}
-                          onChange={(e) =>
-                            updateDraft(draft.localId, {
-                              imageUrl: e.target.value,
-                            })
-                          }
-                          placeholder={t("imageUrlPlaceholder")}
-                          className="flex-1"
-                        />
+                        <div className="flex flex-1 gap-2">
+                          <Input
+                            type="url"
+                            value={draft.pendingUrlInput}
+                            disabled={
+                              draft.imageUrls.length >= MAX_PHOTOS_PER_POST
+                            }
+                            onChange={(e) =>
+                              updateDraft(draft.localId, {
+                                pendingUrlInput: e.target.value,
+                              })
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                handleAddPhotoUrl(draft.localId);
+                              }
+                            }}
+                            placeholder={t("imageUrlPlaceholder")}
+                            className="flex-1"
+                          />
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            disabled={
+                              !draft.pendingUrlInput.trim() ||
+                              draft.imageUrls.length >= MAX_PHOTOS_PER_POST
+                            }
+                            onClick={() => handleAddPhotoUrl(draft.localId)}
+                          >
+                            <Plus className="mr-1 h-4 w-4" />
+                            {t("addPhotoUrlBtn")}
+                          </Button>
+                        </div>
                       </div>
                       <p className="text-xs text-muted-foreground">
-                        {t("uploadHint")}
+                        {t("uploadHint", { max: MAX_PHOTOS_PER_POST })}
                       </p>
-                      {draft.imageUrl.trim() && (
-                        <div className="mt-2 overflow-hidden rounded-md border bg-muted/30 p-2">
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img
-                            src={draft.imageUrl.trim()}
-                            alt={t("imageLabel")}
-                            className="max-h-56 rounded object-contain"
-                          />
+                      {draft.imageUrls.length > 0 && (
+                        <div className="mt-2 grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-5">
+                          {draft.imageUrls.map((url, photoIdx) => (
+                            <div
+                              key={`${draft.localId}-photo-${photoIdx}`}
+                              className="group relative overflow-hidden rounded-md border bg-muted/30"
+                            >
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={url}
+                                alt={`${t("imageLabel")} #${photoIdx + 1}`}
+                                className="h-28 w-full object-cover"
+                              />
+                              <span className="absolute left-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                                #{photoIdx + 1}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label={t("removePhotoAria", {
+                                  num: photoIdx + 1,
+                                })}
+                                onClick={() =>
+                                  handleRemovePhotoAt(draft.localId, photoIdx)
+                                }
+                                className="absolute right-1.5 top-1.5 rounded-full bg-black/70 p-1 text-white hover:bg-destructive"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                              {draft.imageUrls.length > 1 && (
+                                <div className="flex items-center justify-between border-t bg-background/90 px-1 py-0.5">
+                                  <button
+                                    type="button"
+                                    disabled={photoIdx === 0}
+                                    aria-label={t("movePhotoLeftAria", {
+                                      num: photoIdx + 1,
+                                    })}
+                                    onClick={() =>
+                                      handleMovePhoto(draft.localId, photoIdx, -1)
+                                    }
+                                    className="rounded p-0.5 text-muted-foreground hover:bg-muted disabled:opacity-30"
+                                  >
+                                    <ChevronLeft className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      photoIdx === draft.imageUrls.length - 1
+                                    }
+                                    aria-label={t("movePhotoRightAria", {
+                                      num: photoIdx + 1,
+                                    })}
+                                    onClick={() =>
+                                      handleMovePhoto(draft.localId, photoIdx, 1)
+                                    }
+                                    className="rounded p-0.5 text-muted-foreground hover:bg-muted disabled:opacity-30"
+                                  >
+                                    <ChevronRight className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          ))}
                         </div>
                       )}
                     </div>
@@ -1048,12 +1305,19 @@ export default function SocialPostsPage() {
                         >
                           <div className="flex min-w-0 flex-1 gap-3">
                             {item.imageUrl && (
-                              // eslint-disable-next-line @next/next/no-img-element
-                              <img
-                                src={item.imageUrl}
-                                alt={t("imageLabel")}
-                                className="h-16 w-16 shrink-0 rounded border object-cover"
-                              />
+                              <div className="relative h-16 w-16 shrink-0">
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img
+                                  src={item.imageUrl}
+                                  alt={t("imageLabel")}
+                                  className="h-16 w-16 rounded border object-cover"
+                                />
+                                {item.imageUrls && item.imageUrls.length > 1 && (
+                                  <span className="absolute bottom-1 right-1 rounded bg-black/75 px-1 text-[10px] font-medium text-white">
+                                    +{item.imageUrls.length - 1}
+                                  </span>
+                                )}
+                              </div>
                             )}
                             <div className="min-w-0 flex-1 space-y-1">
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -1077,6 +1341,13 @@ export default function SocialPostsPage() {
                                       ? t("statusScheduled")
                                       : t("statusPublished")}
                                 </Badge>
+                                {item.imageUrls && item.imageUrls.length > 1 && (
+                                  <Badge variant="outline">
+                                    {t("photoCountTag", {
+                                      count: item.imageUrls.length,
+                                    })}
+                                  </Badge>
+                                )}
                               </div>
                               <p className="line-clamp-2 text-sm">
                                 {item.message || "—"}

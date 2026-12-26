@@ -10,6 +10,7 @@ import {
   __resetFacebookTokenCacheForTests,
   getFacebookPageAccessToken,
   listFacebookPagePosts,
+  publishFacebookMultiPhotoPost,
   publishFacebookPhotoPost,
   publishFacebookTextPost,
   resolveFacebookScheduleTimestamp,
@@ -294,5 +295,67 @@ describe('Facebook Page posting service', () => {
       message: 'Live update',
       status: 'published',
     });
+  });
+
+  it('publishes multi-photo posts (up to 10 photos) via unpublished photos + attached_media', async () => {
+    const urls = [
+      'https://cdn.example.com/1.jpg',
+      'https://cdn.example.com/2.jpg',
+      'https://cdn.example.com/3.jpg',
+    ];
+    let photoIdx = 0;
+    let feedBody: Record<string, unknown> | null = null;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes('?fields=access_token')) {
+          return jsonRes({ access_token: 'PAGE_TOKEN_1' });
+        }
+        if (url.endsWith('/photos')) {
+          photoIdx += 1;
+          const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+          expect(body.published).toBe(false);
+          expect(body.url).toBe(urls[photoIdx - 1]);
+          return jsonRes({ id: `fb_photo_${photoIdx}` });
+        }
+        if (url.endsWith('/feed')) {
+          feedBody = JSON.parse(init?.body as string) as Record<string, unknown>;
+          return jsonRes({ id: '1582077818311960_multi_1' });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }),
+    );
+
+    const res = await publishFacebookMultiPhotoPost({
+      imageUrls: urls,
+      caption: 'Full living room gallery',
+    });
+
+    expect(res).toEqual({ id: '1582077818311960_multi_1' });
+    expect(photoIdx).toBe(3);
+    expect(feedBody).toEqual({
+      attached_media: [
+        { media_fbid: 'fb_photo_1' },
+        { media_fbid: 'fb_photo_2' },
+        { media_fbid: 'fb_photo_3' },
+      ],
+      message: 'Full living room gallery',
+      access_token: 'PAGE_TOKEN_1',
+    });
+  });
+
+  it('rejects more than 10 photos per Facebook post without calling Meta', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const eleven = Array.from(
+      { length: 11 },
+      (_, i) => `https://cdn.example.com/${i}.jpg`,
+    );
+    await expect(
+      publishFacebookMultiPhotoPost({ imageUrls: eleven }),
+    ).rejects.toThrow(/at most 10 photos/);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

@@ -13,10 +13,15 @@ import {
 import {
   FacebookPostError,
   listFacebookPagePosts,
+  publishFacebookMultiPhotoPost,
   publishFacebookPhotoPost,
   publishFacebookTextPost,
 } from '@/lib/social/facebook';
-import { publishInstagramPhotoPost } from '@/lib/social/instagram';
+import {
+  publishInstagramMultiPhotoPost,
+  publishInstagramPhotoPost,
+} from '@/lib/social/instagram';
+import { parseRequestImageUrls } from '@/lib/social/photo-helpers';
 
 export type SocialPlatform = 'facebook' | 'instagram';
 
@@ -26,6 +31,7 @@ interface BatchPostItemInput {
   message?: unknown;
   link?: unknown;
   image_url?: unknown;
+  image_urls?: unknown;
   caption?: unknown;
   scheduled_at?: unknown;
 }
@@ -40,6 +46,50 @@ export interface BatchItemResult {
   scheduled?: boolean;
   scheduled_for?: string;
   error?: string;
+}
+
+function isMissingColumnError(
+  error: { code?: string; message?: string } | null,
+  column: string,
+): boolean {
+  if (!error) return false;
+  return (
+    error.code === 'PGRST204' ||
+    error.code === '42703' ||
+    (error.message ?? '').includes(column)
+  );
+}
+
+async function insertSocialPostRow(
+  supabase: Awaited<ReturnType<typeof requireRole>>['supabase'],
+  row: Record<string, unknown>,
+  imageUrls: string[],
+) {
+  const payload = {
+    ...row,
+    image_url: imageUrls[0] ?? null,
+    image_urls: imageUrls,
+  };
+  const first = await supabase
+    .from('social_posts')
+    .insert(payload)
+    .select('id, scheduled_for')
+    .single();
+  if (!isMissingColumnError(first.error, 'image_urls')) {
+    return first;
+  }
+  const fallbackPayload = {
+    ...row,
+    image_url:
+      imageUrls.length > 1
+        ? JSON.stringify(imageUrls)
+        : (imageUrls[0] ?? null),
+  };
+  return supabase
+    .from('social_posts')
+    .insert(fallbackPayload)
+    .select('id, scheduled_for')
+    .single();
 }
 
 function isMissingTableError(error: { code?: string; message?: string } | null): boolean {
@@ -146,23 +196,43 @@ export async function POST(request: Request) {
       const mode = raw.mode === 'photo' ? 'photo' : 'text';
       const message = typeof raw.message === 'string' ? raw.message : '';
       const link = typeof raw.link === 'string' ? raw.link : undefined;
-      const imageUrl = typeof raw.image_url === 'string' ? raw.image_url : '';
       const caption = typeof raw.caption === 'string' ? raw.caption : undefined;
       const scheduledAt =
         typeof raw.scheduled_at === 'string' && raw.scheduled_at.trim()
           ? raw.scheduled_at.trim()
           : undefined;
 
+      let imageUrls: string[];
+      try {
+        imageUrls = parseRequestImageUrls(raw.image_urls, raw.image_url);
+      } catch (err) {
+        const msg =
+          err instanceof FacebookPostError
+            ? err.message
+            : 'Invalid photo URLs.';
+        for (const platform of platforms) {
+          results.push({ index: i, platform, ok: false, error: msg });
+        }
+        continue;
+      }
+
       for (const platform of platforms) {
         if (platform === 'facebook') {
           try {
+            const resolvedCaption = caption ?? (message.trim() || undefined);
             const pub =
               mode === 'photo'
-                ? await publishFacebookPhotoPost({
-                    imageUrl,
-                    caption: caption ?? (message.trim() || undefined),
-                    scheduledAt,
-                  })
+                ? imageUrls.length > 1
+                  ? await publishFacebookMultiPhotoPost({
+                      imageUrls,
+                      caption: resolvedCaption,
+                      scheduledAt,
+                    })
+                  : await publishFacebookPhotoPost({
+                      imageUrl: imageUrls[0] ?? '',
+                      caption: resolvedCaption,
+                      scheduledAt,
+                    })
                 : await publishFacebookTextPost({
                     message,
                     link,
@@ -180,19 +250,22 @@ export async function POST(request: Request) {
             });
 
             // Best-effort audit record if migration 063 is applied.
-            void supabase.from('social_posts').insert({
-              account_id: accountId,
-              created_by: userId,
-              platform: 'facebook',
-              post_type: mode,
-              message: mode === 'photo' ? (caption ?? message) || null : message,
-              link_url: link || null,
-              image_url: imageUrl || null,
-              status: pub.scheduled ? 'scheduled' : 'published',
-              scheduled_for: pub.scheduled_for ?? null,
-              published_at: pub.scheduled ? null : new Date().toISOString(),
-              meta_post_id: pub.post_id || pub.id,
-            });
+            void insertSocialPostRow(
+              supabase,
+              {
+                account_id: accountId,
+                created_by: userId,
+                platform: 'facebook',
+                post_type: mode,
+                message: mode === 'photo' ? (caption ?? message) || null : message,
+                link_url: link || null,
+                status: pub.scheduled ? 'scheduled' : 'published',
+                scheduled_for: pub.scheduled_for ?? null,
+                published_at: pub.scheduled ? null : new Date().toISOString(),
+                meta_post_id: pub.post_id || pub.id,
+              },
+              imageUrls,
+            );
           } catch (err) {
             results.push({
               index: i,
@@ -208,12 +281,12 @@ export async function POST(request: Request) {
         }
 
         // Instagram
-        if (mode !== 'photo' || !imageUrl.trim()) {
+        if (mode !== 'photo' || imageUrls.length === 0) {
           results.push({
             index: i,
             platform: 'instagram',
             ok: false,
-            error: 'Instagram posts require Photo + Caption with a public HTTPS image.',
+            error: 'Instagram posts require Photo + Caption with at least one public HTTPS image.',
           });
           continue;
         }
@@ -230,29 +303,28 @@ export async function POST(request: Request) {
             });
             continue;
           }
-          const { data: inserted, error: insErr } = await supabase
-            .from('social_posts')
-            .insert({
+          const { data: inserted, error: insErr } = await insertSocialPostRow(
+            supabase,
+            {
               account_id: accountId,
               created_by: userId,
               platform: 'instagram',
               post_type: 'photo',
               message: igCaption ?? null,
-              image_url: imageUrl.trim(),
               status: 'scheduled',
               scheduled_for: schedDate.toISOString(),
-            })
-            .select('id, scheduled_for')
-            .single();
+            },
+            imageUrls,
+          );
 
-          if (insErr) {
+          if (insErr || !inserted) {
             results.push({
               index: i,
               platform: 'instagram',
               ok: false,
               error: isMissingTableError(insErr)
                 ? 'To schedule Instagram posts for later, run migration 063_social_posts.sql in Supabase first (or post to Instagram immediately).'
-                : insErr.message,
+                : (insErr?.message ?? 'Failed to queue scheduled Instagram post.'),
             });
           } else {
             results.push({
@@ -268,10 +340,16 @@ export async function POST(request: Request) {
         }
 
         try {
-          const igRes = await publishInstagramPhotoPost({
-            imageUrl,
-            caption: igCaption,
-          });
+          const igRes =
+            imageUrls.length > 1
+              ? await publishInstagramMultiPhotoPost({
+                  imageUrls,
+                  caption: igCaption,
+                })
+              : await publishInstagramPhotoPost({
+                  imageUrl: imageUrls[0],
+                  caption: igCaption,
+                });
           results.push({
             index: i,
             platform: 'instagram',
@@ -279,18 +357,21 @@ export async function POST(request: Request) {
             id: igRes.id,
             permalink: igRes.permalink,
           });
-          void supabase.from('social_posts').insert({
-            account_id: accountId,
-            created_by: userId,
-            platform: 'instagram',
-            post_type: 'photo',
-            message: igCaption ?? null,
-            image_url: imageUrl.trim(),
-            status: 'published',
-            published_at: new Date().toISOString(),
-            meta_post_id: igRes.id,
-            permalink_url: igRes.permalink ?? null,
-          });
+          void insertSocialPostRow(
+            supabase,
+            {
+              account_id: accountId,
+              created_by: userId,
+              platform: 'instagram',
+              post_type: 'photo',
+              message: igCaption ?? null,
+              status: 'published',
+              published_at: new Date().toISOString(),
+              meta_post_id: igRes.id,
+              permalink_url: igRes.permalink ?? null,
+            },
+            imageUrls,
+          );
         } catch (err) {
           results.push({
             index: i,

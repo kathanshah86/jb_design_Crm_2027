@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __resetFacebookTokenCacheForTests, FacebookPostError } from './facebook';
 import {
+  publishInstagramMultiPhotoPost,
   publishInstagramPhotoPost,
   resolveInstagramAccountId,
 } from './instagram';
@@ -110,5 +111,50 @@ describe('Instagram posting service', () => {
     await expect(
       publishInstagramPhotoPost({ imageUrl: 'https://cdn.example.com/sofa.jpg' }),
     ).rejects.toMatchObject({ status: 502 });
+  });
+
+  it('publishes 2–10 photos as an Instagram CAROUSEL container', async () => {
+    process.env.IG_ACCOUNT_ID = '17841411111111111';
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ id: 'child_1' }))
+      .mockResolvedValueOnce(jsonResponse({ status_code: 'FINISHED' }))
+      .mockResolvedValueOnce(jsonResponse({ id: 'child_2' }))
+      .mockResolvedValueOnce(jsonResponse({ status_code: 'FINISHED' }))
+      .mockResolvedValueOnce(jsonResponse({ id: 'carousel_99' }))
+      .mockResolvedValueOnce(jsonResponse({ status_code: 'FINISHED' }))
+      .mockResolvedValueOnce(jsonResponse({ id: 'ig_carousel_pub' }))
+      .mockResolvedValueOnce(
+        jsonResponse({ permalink: 'https://www.instagram.com/p/CAROUSEL/' }),
+      );
+
+    const res = await publishInstagramMultiPhotoPost({
+      imageUrls: [
+        'https://cdn.example.com/slide1.jpg',
+        'https://cdn.example.com/slide2.jpg',
+      ],
+      caption: 'Before & after gallery',
+    });
+
+    expect(res).toEqual({
+      id: 'ig_carousel_pub',
+      permalink: 'https://www.instagram.com/p/CAROUSEL/',
+    });
+    const carouselBody = JSON.parse(fetchMock.mock.calls[4][1]?.body as string);
+    expect(carouselBody).toMatchObject({
+      media_type: 'CAROUSEL',
+      children: ['child_1', 'child_2'],
+      caption: 'Before & after gallery',
+    });
+  });
+
+  it('rejects more than 10 photos per Instagram carousel', async () => {
+    const eleven = Array.from(
+      { length: 11 },
+      (_, i) => `https://cdn.example.com/${i}.jpg`,
+    );
+    await expect(
+      publishInstagramMultiPhotoPost({ imageUrls: eleven }),
+    ).rejects.toThrow(/at most 10 photos/);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

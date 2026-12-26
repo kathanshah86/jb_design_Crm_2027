@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS social_posts (
   message TEXT,
   link_url TEXT,
   image_url TEXT,
+  image_urls TEXT[] NOT NULL DEFAULT '{}',
   status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'publishing', 'published', 'failed', 'cancelled')),
   scheduled_for TIMESTAMPTZ,
   published_at TIMESTAMPTZ,

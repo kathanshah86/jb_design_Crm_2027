@@ -6,9 +6,11 @@ const mocks = vi.hoisted(() => ({
   requireRole: vi.fn(),
   publishFacebookTextPost: vi.fn(),
   publishFacebookPhotoPost: vi.fn(),
+  publishFacebookMultiPhotoPost: vi.fn(),
   listFacebookPagePosts: vi.fn(),
   getSocialConnectionsStatus: vi.fn(),
   publishInstagramPhotoPost: vi.fn(),
+  publishInstagramMultiPhotoPost: vi.fn(),
   supabaseFrom: vi.fn(),
 }));
 
@@ -21,6 +23,7 @@ vi.mock('@/lib/social/facebook', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/social/facebook')>()),
   publishFacebookTextPost: mocks.publishFacebookTextPost,
   publishFacebookPhotoPost: mocks.publishFacebookPhotoPost,
+  publishFacebookMultiPhotoPost: mocks.publishFacebookMultiPhotoPost,
   listFacebookPagePosts: mocks.listFacebookPagePosts,
   getSocialConnectionsStatus: mocks.getSocialConnectionsStatus,
 }));
@@ -28,6 +31,7 @@ vi.mock('@/lib/social/facebook', async (importOriginal) => ({
 vi.mock('@/lib/social/instagram', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/social/instagram')>()),
   publishInstagramPhotoPost: mocks.publishInstagramPhotoPost,
+  publishInstagramMultiPhotoPost: mocks.publishInstagramMultiPhotoPost,
 }));
 
 import { GET as getPosts, POST as postBatch } from './route';
@@ -70,9 +74,11 @@ describe('Social batch, Instagram, status & cron routes', () => {
     mocks.requireRole.mockReset();
     mocks.publishFacebookTextPost.mockReset();
     mocks.publishFacebookPhotoPost.mockReset();
+    mocks.publishFacebookMultiPhotoPost.mockReset();
     mocks.listFacebookPagePosts.mockReset();
     mocks.getSocialConnectionsStatus.mockReset();
     mocks.publishInstagramPhotoPost.mockReset();
+    mocks.publishInstagramMultiPhotoPost.mockReset();
     vi.unstubAllEnvs();
   });
 
@@ -204,5 +210,71 @@ describe('Social batch, Instagram, status & cron routes', () => {
       }),
     );
     expect(badAuth.status).toBe(401);
+  });
+
+  it('POST /api/social/posts dispatches multi-photo image_urls (up to 10) to Facebook and Instagram', async () => {
+    const supabase = makeSupabaseMock();
+    mocks.requireRole.mockResolvedValue({ userId: 'u-1', accountId: 'a-1', supabase });
+    mocks.publishFacebookMultiPhotoPost.mockResolvedValue({ id: 'fb_multi_1' });
+    mocks.publishInstagramMultiPhotoPost.mockResolvedValue({
+      id: 'ig_multi_1',
+      permalink: 'https://www.instagram.com/p/MULTI/',
+    });
+
+    const imageUrls = [
+      'https://cdn.example.com/1.jpg',
+      'https://cdn.example.com/2.jpg',
+      'https://cdn.example.com/3.jpg',
+    ];
+    const req = new Request('https://app.test/api/social/posts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [
+          {
+            platforms: ['facebook', 'instagram'],
+            mode: 'photo',
+            image_urls: imageUrls,
+            caption: 'Three project angles',
+          },
+        ],
+      }),
+    });
+
+    const res = await postBatch(req);
+    expect(res.status).toBe(200);
+    expect(mocks.publishFacebookMultiPhotoPost).toHaveBeenCalledWith({
+      imageUrls,
+      caption: 'Three project angles',
+      scheduledAt: undefined,
+    });
+    expect(mocks.publishInstagramMultiPhotoPost).toHaveBeenCalledWith({
+      imageUrls,
+      caption: 'Three project angles',
+    });
+  });
+
+  it('POST /api/social/posts rejects more than 10 photos in image_urls', async () => {
+    const supabase = makeSupabaseMock();
+    mocks.requireRole.mockResolvedValue({ userId: 'u-1', accountId: 'a-1', supabase });
+
+    const req = new Request('https://app.test/api/social/posts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [
+          {
+            platforms: ['facebook'],
+            mode: 'photo',
+            image_urls: Array.from({ length: 11 }, (_, i) => `https://cdn.example.com/${i}.jpg`),
+          },
+        ],
+      }),
+    });
+
+    const res = await postBatch(req);
+    expect(res.status).toBe(400);
+    const json = await res.json();
+    expect(json.results[0].error).toMatch(/at most 10 photos/);
   });
 });
