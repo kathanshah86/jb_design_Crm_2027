@@ -1316,12 +1316,118 @@ async function lostReplyRace(
   };
 }
 
+const TEMPLATE_NAME_VAR_KEYS = new Set(["user_name", "name", "full_name"]);
+
+const NON_NAME_GREETINGS = new Set([
+  "hi",
+  "hii",
+  "hiii",
+  "hello",
+  "helo",
+  "hey",
+  "heyy",
+  "namaste",
+  "hola",
+  "start",
+  "test",
+  "ok",
+  "okay",
+  "yes",
+  "no",
+  "info",
+  "help",
+  "menu",
+  "good morning",
+  "good afternoon",
+  "good evening",
+]);
+
+function isLikelyNameReply(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 60) return false;
+  const normalized = trimmed.toLowerCase().replace(/[!.,?]+$/g, "").trim();
+  if (!normalized || NON_NAME_GREETINGS.has(normalized)) return false;
+  if (/^\d+$/.test(normalized)) return false;
+  if (normalized.includes("http://") || normalized.includes("https://")) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * When a lead already received an outbound template asking for their name
+ * (e.g. `crm_lead_inquiry_start`), treat their first non-greeting text reply
+ * as that name and jump straight to the node after the entry `ask_name` prompt
+ * so they aren't asked for their name twice.
+ */
+async function resolveTemplateNameBypass(
+  db: AdminClient,
+  flow: FlowRow,
+  input: DispatchInboundInput,
+  nodes: Map<string, FlowNodeRow>,
+): Promise<{
+  advanceFromKey: string;
+  capturedNodeKey: string;
+  varKey: string;
+  value: string;
+} | null> {
+  if (flow.trigger_type !== "first_inbound_message") return null;
+  if (input.message.kind !== "text") return null;
+  if (!isLikelyNameReply(input.message.text)) return null;
+
+  const entryNode = flow.entry_node_id
+    ? nodes.get(flow.entry_node_id)
+    : undefined;
+  if (!entryNode) return null;
+
+  let nameNode: FlowNodeRow | undefined = entryNode;
+  if (entryNode.node_type === "start") {
+    const startCfg = entryNode.config as { next_node_key?: string };
+    nameNode = startCfg.next_node_key
+      ? nodes.get(startCfg.next_node_key)
+      : undefined;
+  }
+  if (!nameNode || nameNode.node_type !== "collect_input") return null;
+
+  const nameCfg = nameNode.config as unknown as CollectInputNodeConfig;
+  const varKey = nameCfg.var_key?.trim();
+  if (
+    !varKey ||
+    !TEMPLATE_NAME_VAR_KEYS.has(varKey.toLowerCase()) ||
+    !nameCfg.next_node_key ||
+    !nodes.has(nameCfg.next_node_key)
+  ) {
+    return null;
+  }
+
+  const { data: priorTemplate, error } = await db
+    .from("messages")
+    .select("id")
+    .eq("conversation_id", input.conversationId)
+    .eq("content_type", "template")
+    .limit(1)
+    .maybeSingle();
+
+  if (error || !priorTemplate) return null;
+
+  return {
+    advanceFromKey: nameCfg.next_node_key,
+    capturedNodeKey: nameNode.node_key,
+    varKey,
+    value: input.message.text.trim(),
+  };
+}
+
 async function startNewRun(
   db: AdminClient,
   flow: FlowRow,
   input: DispatchInboundInput,
   nodes: Map<string, FlowNodeRow>,
 ): Promise<DispatchInboundResult> {
+  const bypass = await resolveTemplateNameBypass(db, flow, input, nodes);
+  const startKey = bypass ? bypass.advanceFromKey : flow.entry_node_id!;
+  const initialVars = bypass ? { [bypass.varKey]: bypass.value } : undefined;
+
   // INSERT — partial unique index `idx_one_active_run_per_contact`
   // catches concurrent inserts with 23505. We catch and return as
   // consumed:true (the parallel webhook handles it).
@@ -1340,7 +1446,8 @@ async function startNewRun(
       contact_id: input.contactId,
       conversation_id: input.conversationId,
       status: "active",
-      current_node_key: flow.entry_node_id,
+      current_node_key: startKey,
+      ...(initialVars ? { vars: initialVars } : {}),
     })
     .select("*")
     .maybeSingle();
@@ -1354,19 +1461,39 @@ async function startNewRun(
     return { consumed: false, outcome: "no_match" };
   }
   const run = inserted as FlowRunRow;
+  if (initialVars) {
+    run.vars = initialVars;
+  }
   // Bump the flow's execution counter via atomic RPC (migration 012) and
   // log `started` concurrently with advancing the entry node so the first
   // Meta prompt goes out without waiting for two sequential audit writes.
-  const [, { error: incErr }, outcome] = await Promise.all([
+  const [, , { error: incErr }, , outcome] = await Promise.all([
     logEvent(db, run.id, "started", flow.entry_node_id, {
       flow_id: flow.id,
       trigger_type: flow.trigger_type,
       meta_message_id: input.message.meta_message_id,
     }),
+    bypass
+      ? logEvent(db, run.id, "node_entered", bypass.capturedNodeKey, {
+          captured_key: bypass.varKey,
+          captured_length: bypass.value.length,
+          from_template_reply: true,
+        })
+      : Promise.resolve(),
     db.rpc("increment_flow_execution_count", {
       p_flow_id: flow.id,
     }),
-    advanceFromNodeKey(db, run, flow.entry_node_id!, nodes),
+    bypass
+      ? syncFlowAnswerToContact({
+          db,
+          accountId: flow.account_id,
+          userId: flow.user_id,
+          contactId: input.contactId,
+          varKey: bypass.varKey,
+          value: bypass.value,
+        })
+      : Promise.resolve(),
+    advanceFromNodeKey(db, run, startKey, nodes),
   ]);
   if (incErr) {
     // Non-fatal — the run itself succeeded; only the counter is off.

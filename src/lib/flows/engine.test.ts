@@ -15,6 +15,8 @@ const h = vi.hoisted(() => ({
     activeRuns: [] as Record<string, unknown>[],
     flows: [] as unknown[],
     nodes: [] as unknown[],
+    messages: [] as unknown[],
+    insertedRun: null as Record<string, unknown> | null,
     /** flow_run_events INSERTs (what logEvent wrote). */
     events: [] as Record<string, unknown>[],
     /** Every UPDATE, by table. */
@@ -37,6 +39,7 @@ vi.mock("./admin-client", () => {
     if (table === "flow_runs") return h.state.activeRuns;
     if (table === "flows") return h.state.flows;
     if (table === "flow_nodes") return h.state.nodes;
+    if (table === "messages") return h.state.messages;
     return [];
   }
 
@@ -55,9 +58,23 @@ vi.mock("./admin-client", () => {
       },
       insert: (row: Record<string, unknown>) => {
         if (table === "flow_run_events") h.state.events.push(row);
+        if (table === "flow_runs") {
+          h.state.insertedRun = {
+            id: "run-new",
+            vars: {},
+            reprompt_count: 0,
+            ...row,
+          };
+        }
         return b;
       },
-      maybeSingle: async () => ({ data: rows(table)[0] ?? null, error: null }),
+      maybeSingle: async () => ({
+        data:
+          table === "flow_runs" && h.state.insertedRun
+            ? h.state.insertedRun
+            : (rows(table)[0] ?? null),
+        error: null,
+      }),
       single: async () => ({ data: rows(table)[0] ?? null, error: null }),
       then: (
         resolve: (r: {
@@ -662,5 +679,93 @@ describe("send_buttons / send_list interpolate {{vars.*}} (#553)", () => {
         }),
       }),
     );
+  });
+
+  it("captures first reply as user_name and skips ask_name when conversation already sent a welcome template", async () => {
+    h.state.activeRuns = [];
+    h.state.insertedRun = null;
+    h.state.messages = [{ id: "tpl-msg-1" }];
+    h.state.flows = [{ ...FLOW, trigger_type: "first_inbound_message", entry_node_id: "start" }];
+    h.state.nodes = [
+      { flow_id: FLOW.id, node_key: "start", node_type: "start", config: { next_node_key: "ask_name" } },
+      {
+        flow_id: FLOW.id,
+        node_key: "ask_name",
+        node_type: "collect_input",
+        config: {
+          var_key: "user_name",
+          validation: "any",
+          prompt_text: "Welcome! Please enter your name:",
+          next_node_key: "ask_role",
+        },
+      },
+      {
+        flow_id: FLOW.id,
+        node_key: "ask_role",
+        node_type: "send_buttons",
+        config: {
+          text: "Thanks {{vars.user_name}}! Are you a Customer or a Vendor?",
+          buttons: [
+            { reply_id: "role_customer", title: "Customer", next_node_key: "done" },
+            { reply_id: "role_vendor", title: "Vendor", next_node_key: "done" },
+          ],
+        },
+      },
+      { flow_id: FLOW.id, node_key: "done", node_type: "end", config: {} },
+    ];
+
+    const result = await dispatchInboundToFlows({
+      accountId: "acc-1",
+      userId: "user-1",
+      contactId: "c-1",
+      conversationId: "conv-1",
+      isFirstInboundMessage: true,
+      message: { kind: "text", text: "Kathan shah", meta_message_id: "m-name-1" },
+    });
+
+    expect(result).toMatchObject({ consumed: true, outcome: "started" });
+    expect(h.sendButtons).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bodyText: "Thanks Kathan shah! Are you a Customer or a Vendor?",
+      }),
+    );
+    expect((h.state.insertedRun as Record<string, unknown> | null)?.vars).toEqual({
+      user_name: "Kathan shah",
+    });
+  });
+
+  it("still prompts ask_name when the user sends a generic greeting like Hi", async () => {
+    h.state.activeRuns = [];
+    h.state.insertedRun = null;
+    h.state.messages = [{ id: "tpl-msg-1" }];
+    h.state.flows = [{ ...FLOW, trigger_type: "first_inbound_message", entry_node_id: "start" }];
+    h.state.nodes = [
+      { flow_id: FLOW.id, node_key: "start", node_type: "start", config: { next_node_key: "ask_name" } },
+      {
+        flow_id: FLOW.id,
+        node_key: "ask_name",
+        node_type: "collect_input",
+        config: {
+          var_key: "user_name",
+          validation: "any",
+          prompt_text: "Welcome! Please enter your name:",
+          next_node_key: "ask_role",
+        },
+      },
+      { flow_id: FLOW.id, node_key: "ask_role", node_type: "end", config: {} },
+    ];
+
+    const result = await dispatchInboundToFlows({
+      accountId: "acc-1",
+      userId: "user-1",
+      contactId: "c-1",
+      conversationId: "conv-1",
+      isFirstInboundMessage: true,
+      message: { kind: "text", text: "Hi", meta_message_id: "m-hi-1" },
+    });
+
+    expect(result).toMatchObject({ consumed: true, outcome: "started" });
+    expect(h.sendButtons).not.toHaveBeenCalled();
+    expect((h.state.insertedRun as Record<string, unknown> | null)?.current_node_key).toBe("start");
   });
 });
