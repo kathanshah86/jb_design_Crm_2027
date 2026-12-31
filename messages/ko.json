@@ -939,6 +939,10 @@
       "notFound": "브로드캐스트를 찾을 수 없습니다",
       "template": "템플릿: {name}",
       "createdAt": "{date} 생성",
+      "scheduledFor": "예약 일시: {date}",
+      "scheduledBannerTitle": "자동 발송이 예약되어 있습니다",
+      "scheduledBannerHint": "{date}에 자동으로 발송을 시작합니다 (수신자 {count, number}명).",
+      "sendNowAction": "지금 보내기",
       "deletePrompt": "이 브로드캐스트를 삭제하시겠습니까?",
       "cancel": "취소",
       "confirm": "확인",
@@ -1000,7 +1004,8 @@
       "toastDraftSaved": "초안이 저장되었습니다",
       "broadcastFailed": "브로드캐스트 실패",
       "toastSendTakenOver": "다른 전송 작업이 이 브로드캐스트를 넘겨받아 이 탭에서는 전송을 중단했습니다. 브로드캐스트를 열어 진행 상황을 확인하세요.",
-      "toastSendInterrupted": "서버 연결이 끊겨 전송이 중단되었습니다. 브로드캐스트를 열고 이어서 발송을 눌러 남은 수신자에게 보내세요. 버튼은 5분 이내에 표시됩니다."
+      "toastSendInterrupted": "서버 연결이 끊겨 전송이 중단되었습니다. 브로드캐스트를 열고 이어서 발송을 눌러 남은 수신자에게 보내세요. 버튼은 5분 이내에 표시됩니다.",
+      "toastScheduled": "브로드캐스트가 {date}로 예약되었습니다."
     },
     "wizard": {
       "next": "다음",
@@ -1105,14 +1110,29 @@
         "variablesMapped": "{count}개 매핑됨",
         "saveDraft": "초안으로 저장",
         "sendNow": "브로드캐스트 전송",
+        "scheduleBtn": "브로드캐스트 예약",
         "sending": "전송 중...",
+        "scheduling": "예약 중...",
         "preparing": "준비 중...",
         "progressDesc": "수신자 {total}명 중 {current}명 처리 중...",
         "toastFailedPreview": "미리보기 데이터를 불러오지 못했습니다",
         "estimatedReach": "예상 도달 수",
         "language": "언어",
+        "timingLabel": "전송 시점",
+        "timingNow": "지금 보내기",
+        "timingSchedule": "날짜 및 시간 예약",
+        "dateLabel": "날짜",
+        "timeLabel": "시간",
+        "presetPlus1Hour": "+1시간",
+        "presetTomorrow10Am": "내일 오전 10시",
+        "presetPlus2Days": "+2일",
+        "presetPlus1Week": "+7일",
+        "scheduledForLabel": "예약 일시:",
+        "scheduleInvalidPast": "미래의 날짜와 시간을 선택하세요.",
         "confirmTitle": "브로드캐스트 확인",
-        "confirmDesc": "<b>{template}</b> 템플릿으로 연락처 <b>{count, number}</b>명에게 이 브로드캐스트를 보내려고 합니다. 이 작업은 되돌릴 수 없습니다."
+        "confirmDesc": "<b>{template}</b> 템플릿으로 연락처 <b>{count, number}</b>명에게 이 브로드캐스트를 보내려고 합니다. 이 작업은 되돌릴 수 없습니다.",
+        "confirmScheduleTitle": "예약 브로드캐스트 확인",
+        "confirmScheduleDesc": "<b>{date}</b>에 <b>{template}</b> 템플릿으로 연락처 <b>{count, number}</b>명에게 이 브로드캐스트를 예약합니다."
       }
     },
     "sending": {

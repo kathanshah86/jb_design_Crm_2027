@@ -35,6 +35,7 @@ import {
   Trash2,
   PlayCircle,
   RotateCcw,
+  CalendarClock,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -203,6 +204,43 @@ export default function BroadcastDetailPage() {
     fetchData();
   }, [fetchData]);
 
+  useEffect(() => {
+    if (!broadcast) return;
+
+    if (broadcast.status === 'sending') {
+      const timer = setInterval(() => {
+        void fetchData();
+      }, 5_000);
+      return () => clearInterval(timer);
+    }
+
+    if (broadcast.status === 'scheduled' && broadcast.scheduled_at) {
+      const targetMs = new Date(broadcast.scheduled_at).getTime();
+      if (!Number.isFinite(targetMs)) return;
+
+      const fireDue = async () => {
+        try {
+          await fetch('/api/whatsapp/broadcast/process-due', { method: 'POST' });
+        } catch {
+          // Ignore transient network error
+        }
+        await fetchData();
+      };
+
+      const delay = targetMs - Date.now();
+      if (delay <= 0) {
+        void fireDue();
+        return;
+      }
+      if (delay <= 24 * 60 * 60 * 1000) {
+        const timer = setTimeout(() => {
+          void fireDue();
+        }, delay + 500);
+        return () => clearTimeout(timer);
+      }
+    }
+  }, [broadcast, fetchData]);
+
   const filteredRecipients = useMemo(
     () =>
       statusFilter === 'all'
@@ -362,12 +400,26 @@ export default function BroadcastDetailPage() {
                 {tStatus(status.label)}
               </span>
             </div>
-            <div className="mt-1 flex items-center gap-3 text-sm text-muted-foreground">
+            <div className="mt-1 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
               <span>{t('template', { name: broadcast.template_name })}</span>
               <span>-</span>
               <span>
                 {t('createdAt', { date: new Date(broadcast.created_at).toLocaleDateString() })}
               </span>
+              {broadcast.scheduled_at && (
+                <>
+                  <span>-</span>
+                  <span className="inline-flex items-center gap-1 text-blue-400">
+                    <CalendarClock className="h-3.5 w-3.5" />
+                    {t('scheduledFor', {
+                      date: new Date(broadcast.scheduled_at).toLocaleString(undefined, {
+                        dateStyle: 'medium',
+                        timeStyle: 'short',
+                      }),
+                    })}
+                  </span>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -416,9 +468,43 @@ export default function BroadcastDetailPage() {
         )}
       </div>
 
+      {broadcast.status === 'scheduled' && broadcast.scheduled_at && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-500/30 bg-blue-500/10 p-4">
+          <div className="text-sm">
+            <p className="flex items-center gap-2 font-medium text-foreground">
+              <CalendarClock className="h-4 w-4 text-blue-400" />
+              {t('scheduledBannerTitle')}
+            </p>
+            <p className="mt-0.5 text-muted-foreground">
+              {t('scheduledBannerHint', {
+                date: new Date(broadcast.scheduled_at).toLocaleString(undefined, {
+                  dateStyle: 'medium',
+                  timeStyle: 'short',
+                }),
+                count: pendingCount || broadcast.total_recipients,
+              })}
+            </p>
+          </div>
+          {pendingCount > 0 && (
+            <Button
+              size="sm"
+              onClick={() => handleResume('pending')}
+              disabled={resumingScope !== null}
+            >
+              {resumingScope === 'pending' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              {t('sendNowAction')}
+            </Button>
+          )}
+        </div>
+      )}
+
       {/* Resume / retry (issue #472). Only rendered when there is
-          actually something outstanding. */}
-      {!deliveryInFlight && (pendingCount > 0 || retryableCount > 0) && (
+          actually something outstanding (not for upcoming scheduled runs). */}
+      {broadcast.status !== 'scheduled' && !deliveryInFlight && (pendingCount > 0 || retryableCount > 0) && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4">
           <div className="text-sm">
             <p className="font-medium text-foreground">

@@ -939,6 +939,10 @@
       "notFound": "Disparo não encontrado",
       "template": "Modelo: {name}",
       "createdAt": "Criado em {date}",
+      "scheduledFor": "Agendado para {date}",
+      "scheduledBannerTitle": "Agendado para envio automático",
+      "scheduledBannerHint": "O envio começará automaticamente em {date} ({count, plural, =1 {# destinatário} other {# destinatários}}).",
+      "sendNowAction": "Enviar agora",
       "deletePrompt": "Excluir este disparo?",
       "cancel": "Cancelar",
       "confirm": "Confirmar",
@@ -1000,7 +1004,8 @@
       "toastDraftSaved": "Rascunho salvo",
       "broadcastFailed": "Falha no disparo",
       "toastSendTakenOver": "Outro envio assumiu esta transmissão, então esta aba parou de enviar. Abra a transmissão para acompanhar o progresso.",
-      "toastSendInterrupted": "O envio parou porque a conexão com o servidor caiu. Abra a transmissão e use Retomar envio para enviar aos destinatários restantes. O botão aparece em até 5 minutos."
+      "toastSendInterrupted": "O envio parou porque a conexão com o servidor caiu. Abra a transmissão e use Retomar envio para enviar aos destinatários restantes. O botão aparece em até 5 minutos.",
+      "toastScheduled": "Disparo agendado para {date}."
     },
     "wizard": {
       "next": "Avançar",
@@ -1105,14 +1110,29 @@
         "variablesMapped": "{count} associadas",
         "saveDraft": "Salvar como rascunho",
         "sendNow": "Enviar disparo",
+        "scheduleBtn": "Agendar disparo",
         "sending": "Enviando...",
+        "scheduling": "Agendando...",
         "preparing": "Preparando...",
         "progressDesc": "Processando {current} de {total} destinatários...",
         "toastFailedPreview": "Falha ao carregar os dados da pré-visualização",
         "estimatedReach": "Alcance estimado",
         "language": "Idioma",
+        "timingLabel": "Quando enviar",
+        "timingNow": "Enviar agora",
+        "timingSchedule": "Agendar data e hora",
+        "dateLabel": "Data",
+        "timeLabel": "Hora",
+        "presetPlus1Hour": "+1 Hora",
+        "presetTomorrow10Am": "Amanhã 10:00",
+        "presetPlus2Days": "+2 Dias",
+        "presetPlus1Week": "+7 Dias",
+        "scheduledForLabel": "Agendado para:",
+        "scheduleInvalidPast": "Escolha uma data e hora no futuro.",
         "confirmTitle": "Confirmar disparo",
-        "confirmDesc": "Você está prestes a enviar este disparo para <b>{count, number}</b> {count, plural, =1 {contato} other {contatos}} usando o modelo <b>{template}</b>. Esta ação não pode ser desfeita."
+        "confirmDesc": "Você está prestes a enviar este disparo para <b>{count, number}</b> {count, plural, =1 {contato} other {contatos}} usando o modelo <b>{template}</b>. Esta ação não pode ser desfeita.",
+        "confirmScheduleTitle": "Confirmar disparo agendado",
+        "confirmScheduleDesc": "Este disparo será agendado para <b>{date}</b> para <b>{count, number}</b> {count, plural, =1 {contato} other {contatos}} usando o modelo <b>{template}</b>."
       }
     },
     "sending": {

@@ -939,6 +939,10 @@
       "notFound": "Broadcast not found",
       "template": "Template: {name}",
       "createdAt": "Created {date}",
+      "scheduledFor": "Scheduled for {date}",
+      "scheduledBannerTitle": "Scheduled for automatic delivery",
+      "scheduledBannerHint": "Will start sending automatically on {date} ({count, plural, =1 {# recipient} other {# recipients}}).",
+      "sendNowAction": "Send Now",
       "deletePrompt": "Delete this broadcast?",
       "cancel": "Cancel",
       "confirm": "Confirm",
@@ -1000,7 +1004,8 @@
       "toastDraftSaved": "Draft saved",
       "broadcastFailed": "Broadcast failed",
       "toastSendTakenOver": "Another delivery took over this broadcast, so this tab stopped sending. Open the broadcast to follow its progress.",
-      "toastSendInterrupted": "Sending stopped because the connection to the server dropped. Open the broadcast and select Resume sending to reach the remaining recipients. The button appears within 5 minutes."
+      "toastSendInterrupted": "Sending stopped because the connection to the server dropped. Open the broadcast and select Resume sending to reach the remaining recipients. The button appears within 5 minutes.",
+      "toastScheduled": "Broadcast scheduled for {date}."
     },
     "wizard": {
       "next": "Next",
@@ -1105,14 +1110,29 @@
         "variablesMapped": "{count} mapped",
         "saveDraft": "Save as Draft",
         "sendNow": "Send Broadcast",
+        "scheduleBtn": "Schedule Broadcast",
         "sending": "Sending...",
+        "scheduling": "Scheduling...",
         "preparing": "Preparing...",
         "progressDesc": "Processing {current} of {total} recipients...",
         "toastFailedPreview": "Failed to load preview data",
         "estimatedReach": "Estimated Reach",
         "language": "Language",
+        "timingLabel": "When to Send",
+        "timingNow": "Send Now",
+        "timingSchedule": "Schedule Date & Time",
+        "dateLabel": "Date",
+        "timeLabel": "Time",
+        "presetPlus1Hour": "+1 Hour",
+        "presetTomorrow10Am": "Tomorrow 10:00 AM",
+        "presetPlus2Days": "+2 Days",
+        "presetPlus1Week": "+7 Days",
+        "scheduledForLabel": "Scheduled for:",
+        "scheduleInvalidPast": "Pick a date and time in the future.",
         "confirmTitle": "Confirm Broadcast",
-        "confirmDesc": "You are about to send this broadcast to <b>{count, number}</b> {count, plural, =1 {contact} other {contacts}} using the <b>{template}</b> template. This action cannot be undone."
+        "confirmDesc": "You are about to send this broadcast to <b>{count, number}</b> {count, plural, =1 {contact} other {contacts}} using the <b>{template}</b> template. This action cannot be undone.",
+        "confirmScheduleTitle": "Confirm Scheduled Broadcast",
+        "confirmScheduleDesc": "This broadcast will be scheduled for <b>{date}</b> to <b>{count, number}</b> {count, plural, =1 {contact} other {contacts}} using the <b>{template}</b> template."
       }
     },
     "sending": {

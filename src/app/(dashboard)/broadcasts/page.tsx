@@ -13,7 +13,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { Radio, Plus, Loader2 } from 'lucide-react';
+import { Radio, Plus, Loader2, CalendarClock } from 'lucide-react';
 import { useCan } from '@/hooks/use-can';
 import { GatedButton } from '@/components/ui/gated-button';
 import { getBroadcastStatus } from '@/lib/broadcast-status';
@@ -95,6 +95,58 @@ export default function BroadcastsPage() {
     () => broadcasts.some((b) => b.status === 'sending'),
     [broadcasts],
   );
+
+  const scheduledBroadcasts = useMemo(
+    () =>
+      broadcasts.filter(
+        (b) => b.status === 'scheduled' && Boolean(b.scheduled_at),
+      ),
+    [broadcasts],
+  );
+
+  useEffect(() => {
+    if (!canCreate || scheduledBroadcasts.length === 0) return;
+
+    const triggerDue = async () => {
+      try {
+        const res = await fetch('/api/whatsapp/broadcast/process-due', {
+          method: 'POST',
+        });
+        if (res.ok) {
+          const data = (await res.json().catch(() => null)) as {
+            startedIds?: string[];
+          } | null;
+          if (data?.startedIds && data.startedIds.length > 0) {
+            await fetchBroadcasts();
+          }
+        }
+      } catch {
+        // Non-fatal background due check
+      }
+    };
+
+    const nowMs = Date.now();
+    const dueNow = scheduledBroadcasts.some(
+      (b) => b.scheduled_at && new Date(b.scheduled_at).getTime() <= nowMs,
+    );
+    if (dueNow) {
+      void triggerDue();
+    }
+
+    const futureTimes = scheduledBroadcasts
+      .map((b) => (b.scheduled_at ? new Date(b.scheduled_at).getTime() : NaN))
+      .filter((ms) => Number.isFinite(ms) && ms > nowMs);
+
+    if (futureTimes.length === 0) return;
+    const nextMs = Math.min(...futureTimes) - nowMs;
+    if (nextMs > 24 * 60 * 60 * 1000) return;
+
+    const timer = setTimeout(() => {
+      void triggerDue();
+    }, Math.max(250, nextMs + 500));
+
+    return () => clearTimeout(timer);
+  }, [canCreate, scheduledBroadcasts]);
 
   useEffect(() => {
     function startPolling() {
@@ -278,7 +330,17 @@ export default function BroadcastsPage() {
                       </span>
                     </TableCell>
                     <TableCell className="hidden text-muted-foreground sm:table-cell">
-                      {new Date(broadcast.created_at).toLocaleDateString()}
+                      {broadcast.status === 'scheduled' && broadcast.scheduled_at ? (
+                        <span className="inline-flex items-center gap-1.5 text-blue-400">
+                          <CalendarClock className="h-3.5 w-3.5 shrink-0" />
+                          {new Date(broadcast.scheduled_at).toLocaleString(undefined, {
+                            dateStyle: 'short',
+                            timeStyle: 'short',
+                          })}
+                        </span>
+                      ) : (
+                        new Date(broadcast.created_at).toLocaleDateString()
+                      )}
                     </TableCell>
                   </TableRow>
                 );

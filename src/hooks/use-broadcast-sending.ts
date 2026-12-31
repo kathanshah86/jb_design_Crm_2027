@@ -51,6 +51,12 @@ interface BroadcastPayload {
    * falls back to the template's stored URL only when this is empty.
    */
   headerMediaUrl?: string;
+  /**
+   * Optional ISO timestamp in the future. When present, the broadcast
+   * and its frozen recipient list are stored with `status = 'scheduled'`
+   * so the server cron / CRM due-runner delivers it at that time.
+   */
+  scheduledAt?: string;
 }
 
 export type BroadcastSendInterruption = 'lease_lost' | 'lease_error';
@@ -58,6 +64,7 @@ export type BroadcastSendInterruption = 'lease_lost' | 'lease_error';
 export interface BroadcastSendOutcome {
   broadcastId: string;
   interruption: BroadcastSendInterruption | null;
+  scheduled?: boolean;
 }
 
 interface UseBroadcastSendingReturn {
@@ -320,6 +327,14 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
         throw new Error(t('notLinkedToAccount'));
       }
 
+      const scheduledIso = payload.scheduledAt?.trim() || undefined;
+      if (scheduledIso) {
+        const schedDate = new Date(scheduledIso);
+        if (Number.isNaN(schedDate.getTime()) || schedDate.getTime() <= Date.now()) {
+          throw new Error('Scheduled date and time must be in the future.');
+        }
+      }
+
       // ── Step 1: Resolve audience contacts ─────────────────────────
       setProgress(5);
       const contacts = await resolveAudience(payload.audience);
@@ -327,6 +342,8 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
       if (contacts.length === 0) {
         throw new Error(t('noContactsForAudience'));
       }
+
+      const trimmedHeaderUrl = payload.headerMediaUrl?.trim();
 
       // ── Step 2: Create broadcast row ──────────────────────────────
       setProgress(10);
@@ -344,8 +361,10 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
             tagIds: payload.audience.tagIds,
             customField: payload.audience.customField,
             excludeTagIds: payload.audience.excludeTagIds,
+            ...(trimmedHeaderUrl ? { headerMediaUrl: trimmedHeaderUrl } : {}),
           },
-          status: 'sending',
+          scheduled_at: scheduledIso ?? null,
+          status: scheduledIso ? 'scheduled' : 'sending',
           total_recipients: contacts.length,
           sent_count: 0,
           delivered_count: 0,
@@ -420,6 +439,11 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
             }),
           );
         }
+      }
+
+      if (scheduledIso) {
+        setProgress(100);
+        return { broadcastId: broadcast.id, interruption: null, scheduled: true };
       }
 
       // ── Step 4: Fetch recipients back (joined contact) ────────────

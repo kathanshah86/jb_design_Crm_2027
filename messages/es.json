@@ -939,6 +939,10 @@
       "notFound": "Difusión no encontrada",
       "template": "Plantilla: {name}",
       "createdAt": "Creada el {date}",
+      "scheduledFor": "Programada para {date}",
+      "scheduledBannerTitle": "Programada para envío automático",
+      "scheduledBannerHint": "Se enviará automáticamente el {date} ({count, plural, =1 {# destinatario} other {# destinatarios}}).",
+      "sendNowAction": "Enviar ahora",
       "deletePrompt": "¿Eliminar esta difusión?",
       "cancel": "Cancelar",
       "confirm": "Confirmar",
@@ -1000,7 +1004,8 @@
       "toastDraftSaved": "Borrador guardado",
       "broadcastFailed": "Falló la difusión",
       "toastSendTakenOver": "Otro envío tomó el control de esta difusión, así que esta pestaña dejó de enviar. Abre la difusión para seguir su progreso.",
-      "toastSendInterrupted": "El envío se detuvo porque se perdió la conexión con el servidor. Abre la difusión y usa Reanudar envío para enviar a los destinatarios restantes. El botón aparece en un máximo de 5 minutos."
+      "toastSendInterrupted": "El envío se detuvo porque se perdió la conexión con el servidor. Abre la difusión y usa Reanudar envío para enviar a los destinatarios restantes. El botón aparece en un máximo de 5 minutos.",
+      "toastScheduled": "Difusión programada para {date}."
     },
     "wizard": {
       "next": "Siguiente",
@@ -1105,14 +1110,29 @@
         "variablesMapped": "{count} asignadas",
         "saveDraft": "Guardar como borrador",
         "sendNow": "Enviar difusión",
+        "scheduleBtn": "Programar difusión",
         "sending": "Enviando...",
+        "scheduling": "Programando...",
         "preparing": "Preparando...",
         "progressDesc": "Procesando {current} de {total} destinatarios...",
         "toastFailedPreview": "Error al cargar los datos de la vista previa",
         "estimatedReach": "Alcance estimado",
         "language": "Idioma",
+        "timingLabel": "Cuándo enviar",
+        "timingNow": "Enviar ahora",
+        "timingSchedule": "Programar fecha y hora",
+        "dateLabel": "Fecha",
+        "timeLabel": "Hora",
+        "presetPlus1Hour": "+1 Hora",
+        "presetTomorrow10Am": "Mañana 10:00 AM",
+        "presetPlus2Days": "+2 Días",
+        "presetPlus1Week": "+7 Días",
+        "scheduledForLabel": "Programada para:",
+        "scheduleInvalidPast": "Elige una fecha y hora en el futuro.",
         "confirmTitle": "Confirmar difusión",
-        "confirmDesc": "Estás a punto de enviar esta difusión a <b>{count, number}</b> {count, plural, =1 {contacto} other {contactos}} con la plantilla <b>{template}</b>. Esta acción no se puede deshacer."
+        "confirmDesc": "Estás a punto de enviar esta difusión a <b>{count, number}</b> {count, plural, =1 {contacto} other {contactos}} con la plantilla <b>{template}</b>. Esta acción no se puede deshacer.",
+        "confirmScheduleTitle": "Confirmar difusión programada",
+        "confirmScheduleDesc": "Esta difusión se programará para el <b>{date}</b> a <b>{count, number}</b> {count, plural, =1 {contacto} other {contactos}} con la plantilla <b>{template}</b>."
       }
     },
     "sending": {

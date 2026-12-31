@@ -45,12 +45,13 @@ export default function NewBroadcastPage() {
   >({});
   const [headerMediaUrl, setHeaderMediaUrl] = useState('');
   const [name, setName] = useState('');
+  const [scheduledAt, setScheduledAt] = useState<string | null>(null);
 
   async function handleSend() {
     if (!template) return;
 
     try {
-      const { broadcastId, interruption } = await createAndSendBroadcast({
+      const { broadcastId, interruption, scheduled } = await createAndSendBroadcast({
         name,
         template,
         audience: {
@@ -62,9 +63,21 @@ export default function NewBroadcastPage() {
         },
         variables,
         headerMediaUrl,
+        ...(scheduledAt ? { scheduledAt } : {}),
       });
-      if (interruption === 'lease_lost') toast.warning(t('toastSendTakenOver'));
-      if (interruption === 'lease_error') toast.error(t('toastSendInterrupted'));
+      if (scheduled && scheduledAt) {
+        toast.success(
+          t('toastScheduled', {
+            date: new Date(scheduledAt).toLocaleString(undefined, {
+              dateStyle: 'medium',
+              timeStyle: 'short',
+            }),
+          }),
+        );
+      } else {
+        if (interruption === 'lease_lost') toast.warning(t('toastSendTakenOver'));
+        if (interruption === 'lease_error') toast.error(t('toastSendInterrupted'));
+      }
       router.push(`/broadcasts/${broadcastId}`);
     } catch (err) {
       // Previously swallowed with console.error — the wizard would
@@ -223,6 +236,8 @@ export default function NewBroadcastPage() {
               onNameChange={setName}
               template={template}
               audience={audience}
+              scheduledAt={scheduledAt}
+              onScheduledAtChange={setScheduledAt}
               onSend={handleSend}
               onSaveDraft={handleSaveDraft}
               onBack={() => setCurrentStep(2)}

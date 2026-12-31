@@ -144,7 +144,7 @@ export async function planBroadcastResume(
 ): Promise<ResumePlan> {
   const { data: broadcast, error: bcError } = await db
     .from('broadcasts')
-    .select('id, template_name, template_language')
+    .select('id, template_name, template_language, audience_filter')
     .eq('id', broadcastId)
     .eq('account_id', accountId)
     .maybeSingle();
@@ -252,6 +252,15 @@ export async function planBroadcastResume(
     );
   }
 
+  const audienceFilter = broadcast.audience_filter as {
+    headerMediaUrl?: unknown;
+  } | null;
+  const headerMediaUrl =
+    typeof audienceFilter?.headerMediaUrl === 'string' &&
+    audienceFilter.headerMediaUrl.trim()
+      ? audienceFilter.headerMediaUrl.trim()
+      : undefined;
+
   const plan: BroadcastPlan = {
     broadcastId,
     templateName: broadcast.template_name,
@@ -259,6 +268,7 @@ export async function planBroadcastResume(
     phoneNumberId: config.phone_number_id,
     accessToken: decrypt(config.access_token),
     templateRow: resolvedTemplate.row,
+    ...(headerMediaUrl ? { headerMediaUrl } : {}),
     planned: slice.map((row) => ({
       recipientRowId: row.id,
       phone: sanitizePhoneForMeta(contactPhone(row) ?? ''),
