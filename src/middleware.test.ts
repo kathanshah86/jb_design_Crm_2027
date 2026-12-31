@@ -140,9 +140,9 @@ describe("middleware — every dashboard route requires a session", () => {
 });
 
 describe("middleware — machine endpoints skip cookie auth lookup", () => {
-  it("passes /api/v1/contacts and /api/whatsapp/webhook through without rotating cookies", async () => {
+  it("passes /api/v1/contacts, /api/sb/auth/v1/token, and /api/whatsapp/webhook through without rotating cookies", async () => {
     refreshedCookies = [ROTATED];
-    for (const path of ["/api/v1/contacts", "/api/whatsapp/webhook"]) {
+    for (const path of ["/api/v1/contacts", "/api/sb/auth/v1/token", "/api/whatsapp/webhook"]) {
       const res = await middleware(new NextRequest(`https://app.test${path}`));
       expect(res.status).toBe(200);
       expect(res.cookies.get(ROTATED.name)).toBeUndefined();

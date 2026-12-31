@@ -12,7 +12,11 @@ export async function middleware(request: NextRequest) {
   // webhook verifies Meta's HMAC signature — neither uses Supabase browser
   // cookies, so skip the redundant auth.getUser() round-trip on every call.
   const pathname = request.nextUrl.pathname
-  if (pathname.startsWith('/api/v1/') || pathname === '/api/whatsapp/webhook') {
+  if (
+    pathname.startsWith('/api/v1/') ||
+    pathname.startsWith('/api/sb/') ||
+    pathname === '/api/whatsapp/webhook'
+  ) {
     return supabaseResponse
   }
 

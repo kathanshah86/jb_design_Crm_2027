@@ -136,6 +136,19 @@ const nextConfig: NextConfig = {
    * they apply to every response regardless of which cache rule
    * matched.
    */
+  async rewrites() {
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim().replace(/\/+$/, "");
+    if (!supabaseUrl || !/^https?:\/\//i.test(supabaseUrl)) {
+      return [];
+    }
+    return [
+      {
+        source: "/api/sb/:path*",
+        destination: `${supabaseUrl}/:path*`,
+      },
+    ];
+  },
+
   async headers() {
     return [
       {
