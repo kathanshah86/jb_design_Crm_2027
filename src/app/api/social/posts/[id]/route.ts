@@ -5,17 +5,8 @@ import {
   requireRole,
   toErrorResponse,
 } from '@/lib/auth/account';
-import {
-  publishInstagramMultiPhotoPost,
-  publishInstagramPhotoPost,
-} from '@/lib/social/instagram';
-import {
-  FacebookPostError,
-  publishFacebookMultiPhotoPost,
-  publishFacebookPhotoPost,
-  publishFacebookTextPost,
-} from '@/lib/social/facebook';
-import { extractStoredImageUrls } from '@/lib/social/photo-helpers';
+import { FacebookPostError } from '@/lib/social/facebook';
+import { dispatchQueuedSocialRow } from '@/lib/social/dispatch-queued';
 
 /** Publish a CRM-queued `social_posts` row immediately. */
 export async function POST(
@@ -47,42 +38,7 @@ export async function POST(
     }
 
     try {
-      let metaPostId = '';
-      let permalinkUrl: string | null = null;
-
-      const storedUrls = extractStoredImageUrls(post);
-      if (post.platform === 'instagram') {
-        const res =
-          storedUrls.length > 1
-            ? await publishInstagramMultiPhotoPost({
-                imageUrls: storedUrls,
-                caption: (post.message as string | null) ?? undefined,
-              })
-            : await publishInstagramPhotoPost({
-                imageUrl: storedUrls[0] ?? '',
-                caption: (post.message as string | null) ?? undefined,
-              });
-        metaPostId = res.id;
-        permalinkUrl = res.permalink ?? null;
-      } else if (post.post_type === 'photo') {
-        const res =
-          storedUrls.length > 1
-            ? await publishFacebookMultiPhotoPost({
-                imageUrls: storedUrls,
-                caption: (post.message as string | null) ?? undefined,
-              })
-            : await publishFacebookPhotoPost({
-                imageUrl: storedUrls[0] ?? '',
-                caption: (post.message as string | null) ?? undefined,
-              });
-        metaPostId = res.post_id || res.id;
-      } else {
-        const res = await publishFacebookTextPost({
-          message: (post.message as string) ?? '',
-          link: (post.link_url as string | null) ?? undefined,
-        });
-        metaPostId = res.id;
-      }
+      const { metaPostId, permalinkUrl } = await dispatchQueuedSocialRow(post);
 
       await supabase
         .from('social_posts')

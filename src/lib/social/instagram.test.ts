@@ -3,6 +3,7 @@ import { __resetFacebookTokenCacheForTests, FacebookPostError } from './facebook
 import {
   publishInstagramMultiPhotoPost,
   publishInstagramPhotoPost,
+  publishInstagramVideoPost,
   resolveInstagramAccountId,
 } from './instagram';
 
@@ -156,5 +157,33 @@ describe('Instagram posting service', () => {
       publishInstagramMultiPhotoPost({ imageUrls: eleven }),
     ).rejects.toThrow(/at most 10 photos/);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('publishes video as an Instagram REELS container', async () => {
+    process.env.IG_ACCOUNT_ID = '17841411111111111';
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ id: 'reel_container_1' }))
+      .mockResolvedValueOnce(jsonResponse({ status_code: 'FINISHED' }))
+      .mockResolvedValueOnce(jsonResponse({ id: 'ig_reel_pub_1' }))
+      .mockResolvedValueOnce(
+        jsonResponse({ permalink: 'https://www.instagram.com/reel/XYZ/' }),
+      );
+
+    const res = await publishInstagramVideoPost({
+      videoUrl: 'https://cdn.example.com/reel.mp4',
+      caption: 'New kitchen reveal',
+    });
+
+    expect(res).toEqual({
+      id: 'ig_reel_pub_1',
+      permalink: 'https://www.instagram.com/reel/XYZ/',
+    });
+    const body = JSON.parse(fetchMock.mock.calls[0][1]?.body as string);
+    expect(body).toMatchObject({
+      media_type: 'REELS',
+      video_url: 'https://cdn.example.com/reel.mp4',
+      share_to_feed: true,
+      caption: 'New kitchen reveal',
+    });
   });
 });

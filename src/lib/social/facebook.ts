@@ -279,7 +279,7 @@ export function resolveFacebookScheduleTimestamp(
 }
 
 async function postToFacebookEdge(
-  edge: 'feed' | 'photos',
+  edge: 'feed' | 'photos' | 'videos',
   payload: Record<string, string | number | boolean>,
   scheduledFor?: string,
 ): Promise<FacebookPublishResult> {
@@ -389,6 +389,34 @@ export interface PublishFacebookMultiPhotoArgs {
   scheduledAt?: string;
 }
 
+export interface PublishFacebookVideoArgs {
+  videoUrl: string;
+  title?: string;
+  caption?: string;
+  scheduledAt?: string;
+}
+
+/**
+ * Validate a single public HTTPS media URL (image, GIF, or video) against SSRF rules.
+ */
+export async function validateDeliverableHttpsUrl(
+  rawUrl: string,
+  fieldName: string,
+): Promise<string> {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new FacebookPostError(`'${fieldName}' is required.`, 400);
+  }
+  const validatedUrl = validateHttpUrl(trimmed, fieldName, true);
+  if (!(await isDeliverableUrl(validatedUrl))) {
+    throw new FacebookPostError(
+      `'${fieldName}' must be a publicly reachable HTTPS URL.`,
+      400,
+    );
+  }
+  return validatedUrl;
+}
+
 /**
  * Validate 1..maxCount photo URLs for HTTPS and SSRF/reachability.
  */
@@ -421,6 +449,39 @@ export async function validatePhotoUrls(
     );
   }
   return validatedUrls;
+}
+
+/**
+ * Publish (or natively schedule) a video / Reel post to the configured
+ * Facebook Page via `/{pageId}/videos` using a public HTTPS `file_url`.
+ */
+export async function publishFacebookVideoPost(
+  args: PublishFacebookVideoArgs,
+): Promise<FacebookPublishResult> {
+  const validatedUrl = await validateDeliverableHttpsUrl(
+    args.videoUrl,
+    'video_url',
+  );
+
+  const payload: Record<string, string | number | boolean> = {
+    file_url: validatedUrl,
+  };
+  if (args.title && args.title.trim()) {
+    payload.title = args.title.trim();
+  }
+  if (args.caption && args.caption.trim()) {
+    payload.description = args.caption.trim();
+  }
+
+  let scheduledFor: string | undefined;
+  if (args.scheduledAt && args.scheduledAt.trim()) {
+    const sched = resolveFacebookScheduleTimestamp(args.scheduledAt.trim());
+    payload.published = false;
+    payload.scheduled_publish_time = sched.unixSeconds;
+    scheduledFor = sched.iso;
+  }
+
+  return postToFacebookEdge('videos', payload, scheduledFor);
 }
 
 /**
@@ -554,11 +615,13 @@ export interface RemoteFacebookPost {
   scheduledFor?: string;
   imageUrl?: string;
   imageUrls?: string[];
+  mediaType?: 'text' | 'photo' | 'video';
   permalinkUrl?: string;
   status: 'scheduled' | 'published';
 }
 
 interface RawMetaAttachmentNode {
+  media_type?: string;
   media?: { image?: { src?: string } };
   subattachments?: { data?: Array<{ media?: { image?: { src?: string } } }> };
 }
@@ -628,6 +691,13 @@ export async function listFacebookPagePosts(): Promise<{
   ): RemoteFacebookPost | null => {
     if (!item.id) return null;
     const imageUrls = extractAttachmentImages(item);
+    const rawType = item.attachments?.data?.[0]?.media_type?.toLowerCase();
+    const mediaType: 'text' | 'photo' | 'video' | undefined =
+      rawType === 'video'
+        ? 'video'
+        : rawType === 'photo' || rawType === 'album'
+          ? 'photo'
+          : undefined;
     return {
       id: item.id,
       message: item.message ?? '',
@@ -637,6 +707,7 @@ export async function listFacebookPagePosts(): Promise<{
         : undefined,
       imageUrl: item.full_picture ?? imageUrls[0],
       ...(imageUrls.length > 0 ? { imageUrls } : {}),
+      ...(mediaType ? { mediaType } : {}),
       permalinkUrl: item.permalink_url,
       status,
     };

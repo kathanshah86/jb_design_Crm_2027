@@ -16,10 +16,12 @@ import {
   publishFacebookMultiPhotoPost,
   publishFacebookPhotoPost,
   publishFacebookTextPost,
+  publishFacebookVideoPost,
 } from '@/lib/social/facebook';
 import {
   publishInstagramMultiPhotoPost,
   publishInstagramPhotoPost,
+  publishInstagramVideoPost,
 } from '@/lib/social/instagram';
 import { parseRequestImageUrls } from '@/lib/social/photo-helpers';
 
@@ -32,6 +34,8 @@ interface BatchPostItemInput {
   link?: unknown;
   image_url?: unknown;
   image_urls?: unknown;
+  video_url?: unknown;
+  title?: unknown;
   caption?: unknown;
   scheduled_at?: unknown;
 }
@@ -193,9 +197,17 @@ export async function POST(request: Request) {
         continue;
       }
 
-      const mode = raw.mode === 'photo' ? 'photo' : 'text';
+      const mode =
+        raw.mode === 'photo'
+          ? 'photo'
+          : raw.mode === 'video'
+            ? 'video'
+            : 'text';
       const message = typeof raw.message === 'string' ? raw.message : '';
       const link = typeof raw.link === 'string' ? raw.link : undefined;
+      const videoUrl =
+        typeof raw.video_url === 'string' ? raw.video_url.trim() : '';
+      const title = typeof raw.title === 'string' ? raw.title : undefined;
       const caption = typeof raw.caption === 'string' ? raw.caption : undefined;
       const scheduledAt =
         typeof raw.scheduled_at === 'string' && raw.scheduled_at.trim()
@@ -204,7 +216,12 @@ export async function POST(request: Request) {
 
       let imageUrls: string[];
       try {
-        imageUrls = parseRequestImageUrls(raw.image_urls, raw.image_url);
+        imageUrls =
+          mode === 'video'
+            ? videoUrl
+              ? [videoUrl]
+              : []
+            : parseRequestImageUrls(raw.image_urls, raw.image_url);
       } catch (err) {
         const msg =
           err instanceof FacebookPostError
@@ -221,23 +238,30 @@ export async function POST(request: Request) {
           try {
             const resolvedCaption = caption ?? (message.trim() || undefined);
             const pub =
-              mode === 'photo'
-                ? imageUrls.length > 1
-                  ? await publishFacebookMultiPhotoPost({
-                      imageUrls,
-                      caption: resolvedCaption,
-                      scheduledAt,
-                    })
-                  : await publishFacebookPhotoPost({
-                      imageUrl: imageUrls[0] ?? '',
-                      caption: resolvedCaption,
-                      scheduledAt,
-                    })
-                : await publishFacebookTextPost({
-                    message,
-                    link,
+              mode === 'video'
+                ? await publishFacebookVideoPost({
+                    videoUrl,
+                    title,
+                    caption: resolvedCaption,
                     scheduledAt,
-                  });
+                  })
+                : mode === 'photo'
+                  ? imageUrls.length > 1
+                    ? await publishFacebookMultiPhotoPost({
+                        imageUrls,
+                        caption: resolvedCaption,
+                        scheduledAt,
+                      })
+                    : await publishFacebookPhotoPost({
+                        imageUrl: imageUrls[0] ?? '',
+                        caption: resolvedCaption,
+                        scheduledAt,
+                      })
+                  : await publishFacebookTextPost({
+                      message,
+                      link,
+                      scheduledAt,
+                    });
 
             results.push({
               index: i,
@@ -257,7 +281,8 @@ export async function POST(request: Request) {
                 created_by: userId,
                 platform: 'facebook',
                 post_type: mode,
-                message: mode === 'photo' ? (caption ?? message) || null : message,
+                message:
+                  mode === 'text' ? message : (caption ?? message) || null,
                 link_url: link || null,
                 status: pub.scheduled ? 'scheduled' : 'published',
                 scheduled_for: pub.scheduled_for ?? null,
@@ -281,12 +306,18 @@ export async function POST(request: Request) {
         }
 
         // Instagram
-        if (mode !== 'photo' || imageUrls.length === 0) {
+        if (
+          (mode !== 'photo' && mode !== 'video') ||
+          imageUrls.length === 0
+        ) {
           results.push({
             index: i,
             platform: 'instagram',
             ok: false,
-            error: 'Instagram posts require Photo + Caption with at least one public HTTPS image.',
+            error:
+              mode === 'video'
+                ? 'Instagram Reel requires a public HTTPS video URL.'
+                : 'Instagram posts require Photo + Caption or Video / Reel with a public HTTPS URL.',
           });
           continue;
         }
@@ -309,7 +340,7 @@ export async function POST(request: Request) {
               account_id: accountId,
               created_by: userId,
               platform: 'instagram',
-              post_type: 'photo',
+              post_type: mode,
               message: igCaption ?? null,
               status: 'scheduled',
               scheduled_for: schedDate.toISOString(),
@@ -341,15 +372,20 @@ export async function POST(request: Request) {
 
         try {
           const igRes =
-            imageUrls.length > 1
-              ? await publishInstagramMultiPhotoPost({
-                  imageUrls,
+            mode === 'video'
+              ? await publishInstagramVideoPost({
+                  videoUrl: imageUrls[0],
                   caption: igCaption,
                 })
-              : await publishInstagramPhotoPost({
-                  imageUrl: imageUrls[0],
-                  caption: igCaption,
-                });
+              : imageUrls.length > 1
+                ? await publishInstagramMultiPhotoPost({
+                    imageUrls,
+                    caption: igCaption,
+                  })
+                : await publishInstagramPhotoPost({
+                    imageUrl: imageUrls[0],
+                    caption: igCaption,
+                  });
           results.push({
             index: i,
             platform: 'instagram',
@@ -363,7 +399,7 @@ export async function POST(request: Request) {
               account_id: accountId,
               created_by: userId,
               platform: 'instagram',
-              post_type: 'photo',
+              post_type: mode,
               message: igCaption ?? null,
               status: 'published',
               published_at: new Date().toISOString(),

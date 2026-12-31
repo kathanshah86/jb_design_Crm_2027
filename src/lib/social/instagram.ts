@@ -3,6 +3,7 @@ import {
   MAX_PHOTOS_PER_POST,
   getFacebookConfig,
   parseAndThrowMetaError,
+  validateDeliverableHttpsUrl,
   validatePhotoUrls,
 } from '@/lib/social/facebook';
 
@@ -66,8 +67,10 @@ async function waitForInstagramContainerReady(
   graphVersion: string,
   creationId: string,
   accessToken: string,
+  maxAttempts = CONTAINER_POLL_MAX_ATTEMPTS,
+  intervalMs = CONTAINER_POLL_INTERVAL_MS,
 ): Promise<void> {
-  for (let i = 0; i < CONTAINER_POLL_MAX_ATTEMPTS; i += 1) {
+  for (let i = 0; i < maxAttempts; i += 1) {
     const res = await fetch(
       `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(creationId)}?fields=status_code`,
       {
@@ -92,7 +95,7 @@ async function waitForInstagramContainerReady(
         502,
       );
     }
-    await new Promise((r) => setTimeout(r, CONTAINER_POLL_INTERVAL_MS));
+    await new Promise((r) => setTimeout(r, intervalMs));
   }
 }
 
@@ -102,6 +105,8 @@ async function createInstagramMediaContainer(args: {
   accessToken: string;
   payload: Record<string, unknown>;
   fallbackError: string;
+  maxPollAttempts?: number;
+  pollIntervalMs?: number;
 }): Promise<string> {
   let createRes: Response;
   try {
@@ -142,6 +147,8 @@ async function createInstagramMediaContainer(args: {
     args.graphVersion,
     containerData.id,
     args.accessToken,
+    args.maxPollAttempts,
+    args.pollIntervalMs,
   );
   return containerData.id;
 }
@@ -289,6 +296,52 @@ export async function publishInstagramMultiPhotoPost(
     igUserId,
     accessToken: systemUserToken,
     creationId: carouselId,
+  });
+}
+
+export interface PublishInstagramVideoArgs {
+  videoUrl: string;
+  caption?: string;
+  shareToFeed?: boolean;
+}
+
+/**
+ * Publish a Video / Reel to the linked Instagram Business Account via
+ * Meta's `media_type: 'REELS'` container + status poll + `media_publish`.
+ */
+export async function publishInstagramVideoPost(
+  args: PublishInstagramVideoArgs,
+): Promise<InstagramPublishResult> {
+  const validatedUrl = await validateDeliverableHttpsUrl(
+    args.videoUrl,
+    'video_url',
+  );
+  const { systemUserToken, graphVersion } = getFacebookConfig();
+  const igUserId = await resolveInstagramAccountId();
+  const trimmedCaption = args.caption?.trim();
+
+  const payload: Record<string, unknown> = {
+    media_type: 'REELS',
+    video_url: validatedUrl,
+    share_to_feed: args.shareToFeed ?? true,
+  };
+  if (trimmedCaption) payload.caption = trimmedCaption;
+
+  const creationId = await createInstagramMediaContainer({
+    graphVersion,
+    igUserId,
+    accessToken: systemUserToken,
+    payload,
+    fallbackError: 'Failed to create Instagram Reels video container.',
+    maxPollAttempts: 15,
+    pollIntervalMs: 2_000,
+  });
+
+  return publishInstagramContainer({
+    graphVersion,
+    igUserId,
+    accessToken: systemUserToken,
+    creationId,
   });
 }
 

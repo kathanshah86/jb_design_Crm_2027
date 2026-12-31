@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS social_posts (
   account_id UUID NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   created_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
   platform TEXT NOT NULL CHECK (platform IN ('facebook', 'instagram')),
-  post_type TEXT NOT NULL CHECK (post_type IN ('text', 'photo')),
+  post_type TEXT NOT NULL CHECK (post_type IN ('text', 'photo', 'video')),
   message TEXT,
   link_url TEXT,
   image_url TEXT,

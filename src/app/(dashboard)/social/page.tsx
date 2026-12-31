@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Clock,
   ExternalLink,
+  Film,
   Image as ImageIcon,
   Loader2,
   Plus,
@@ -41,7 +42,7 @@ import { useAuth } from "@/hooks/use-auth";
 import { uploadAccountMedia } from "@/lib/storage/upload-media";
 
 type SocialPlatform = "facebook" | "instagram";
-type PostMode = "text" | "photo";
+type PostMode = "text" | "photo" | "video";
 type TimingMode = "now" | "schedule";
 
 interface DraftPost {
@@ -52,6 +53,8 @@ interface DraftPost {
   link: string;
   imageUrls: string[];
   pendingUrlInput: string;
+  videoUrl: string;
+  videoTitle: string;
   caption: string;
   timing: TimingMode;
   scheduleDate: string;
@@ -81,6 +84,7 @@ interface RemoteFacebookPost {
   scheduledFor?: string;
   imageUrl?: string;
   imageUrls?: string[];
+  mediaType?: "text" | "photo" | "video";
   permalinkUrl?: string;
   status: "scheduled" | "published";
 }
@@ -119,6 +123,7 @@ interface QueueDisplayItem {
   source: "facebook" | "crm";
   actionId: string;
   platform: SocialPlatform;
+  postType?: PostMode;
   status: "scheduled" | "published" | "failed";
   message: string;
   imageUrl?: string;
@@ -134,10 +139,23 @@ const ALLOWED_IMAGE_TYPES = new Set([
   "image/jpeg",
   "image/jpg",
   "image/webp",
+  "image/gif",
+]);
+const ALLOWED_VIDEO_TYPES = new Set([
+  "video/mp4",
+  "video/quicktime",
+  "video/3gpp",
+  "video/3gp",
 ]);
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_GIF_BYTES = 16 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 16 * 1024 * 1024;
 const MAX_BATCH_POSTS = 20;
 const MAX_PHOTOS_PER_POST = 10;
+
+function isGifUrl(url: string): boolean {
+  return /\.gif($|\?)/i.test(url);
+}
 
 function extractCrmRowImageUrls(row: CrmSocialPostRow): string[] {
   if (Array.isArray(row.image_urls) && row.image_urls.length > 0) {
@@ -195,6 +213,8 @@ function createEmptyDraft(overrides?: Partial<DraftPost>): DraftPost {
     link: "",
     imageUrls: [],
     pendingUrlInput: "",
+    videoUrl: "",
+    videoTitle: "",
     caption: "",
     timing: "now",
     scheduleDate: tomorrow.date,
@@ -243,6 +263,7 @@ export default function SocialPostsPage() {
   const [queueTab, setQueueTab] = useState<"scheduled" | "published">("scheduled");
 
   const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const videoFileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   const fetchStatus = useCallback(async () => {
     setStatusLoading(true);
@@ -307,11 +328,11 @@ export default function SocialPostsPage() {
           const nextPlatforms = exists
             ? d.platforms.filter((p) => p !== platform)
             : [...d.platforms, platform];
-          const requiresPhoto = nextPlatforms.includes("instagram");
+          const requiresMedia = nextPlatforms.includes("instagram");
           return {
             ...d,
             platforms: nextPlatforms,
-            mode: requiresPhoto ? "photo" : d.mode,
+            mode: requiresMedia && d.mode === "text" ? "photo" : d.mode,
           };
         }),
       );
@@ -382,15 +403,17 @@ export default function SocialPostsPage() {
 
     const validFiles: File[] = [];
     for (const file of files.slice(0, remainingSlots)) {
-      if (!ALLOWED_IMAGE_TYPES.has(file.type.toLowerCase())) {
+      const mime = file.type.toLowerCase();
+      if (!ALLOWED_IMAGE_TYPES.has(mime)) {
         toast.error(t("toastInvalidImage"));
         continue;
       }
-      if (file.size > MAX_IMAGE_BYTES) {
+      const capBytes = mime === "image/gif" ? MAX_GIF_BYTES : MAX_IMAGE_BYTES;
+      if (file.size > capBytes) {
         toast.error(
           t("toastImageTooLarge", {
             size: (file.size / (1024 * 1024)).toFixed(1),
-            max: "5",
+            max: mime === "image/gif" ? "16" : "5",
           }),
         );
         continue;
@@ -447,6 +470,37 @@ export default function SocialPostsPage() {
       imageUrls: [...draft.imageUrls, raw],
       pendingUrlInput: "",
     });
+  };
+
+  const handleVideoFileSelected = async (
+    localId: string,
+    file: File | undefined,
+  ) => {
+    if (!file) return;
+    const mime = file.type.toLowerCase();
+    const looksLikeVideoExt = /\.(mp4|mov|3gp|3gpp)$/i.test(file.name);
+    if (!ALLOWED_VIDEO_TYPES.has(mime) && !looksLikeVideoExt) {
+      toast.error(t("toastInvalidVideo"));
+      return;
+    }
+    if (file.size > MAX_VIDEO_BYTES) {
+      toast.error(
+        t("toastVideoTooLarge", {
+          size: (file.size / (1024 * 1024)).toFixed(1),
+          max: "16",
+        }),
+      );
+      return;
+    }
+    updateDraft(localId, { uploading: true });
+    try {
+      const { publicUrl } = await uploadAccountMedia("chat-media", file);
+      updateDraft(localId, { videoUrl: publicUrl, uploading: false });
+      toast.success(t("toastVideoUploadSuccess"));
+    } catch (err) {
+      updateDraft(localId, { uploading: false });
+      toast.error(err instanceof Error ? err.message : t("toastUploadFailed"));
+    }
   };
 
   const handleRemovePhotoAt = (localId: string, photoIndex: number) => {
@@ -515,6 +569,12 @@ export default function SocialPostsPage() {
           return;
         }
       }
+      if (d.mode === "video") {
+        if (!d.videoUrl.trim() || !d.videoUrl.trim().startsWith("https://")) {
+          toast.error(t("toastVideoRequired", { num }));
+          return;
+        }
+      }
       if (d.timing === "schedule") {
         const iso = combineScheduleIso(d.scheduleDate, d.scheduleTime);
         if (!iso || new Date(iso).getTime() <= Date.now()) {
@@ -535,7 +595,15 @@ export default function SocialPostsPage() {
           link: d.mode === "text" && d.link.trim() ? d.link.trim() : undefined,
           image_url: d.mode === "photo" ? urls[0] : undefined,
           image_urls: d.mode === "photo" ? urls : undefined,
-          caption: d.mode === "photo" && d.caption.trim() ? d.caption.trim() : undefined,
+          video_url: d.mode === "video" ? d.videoUrl.trim() : undefined,
+          title:
+            d.mode === "video" && d.videoTitle.trim()
+              ? d.videoTitle.trim()
+              : undefined,
+          caption:
+            (d.mode === "photo" || d.mode === "video") && d.caption.trim()
+              ? d.caption.trim()
+              : undefined,
           scheduled_at:
             d.timing === "schedule"
               ? combineScheduleIso(d.scheduleDate, d.scheduleTime)
@@ -654,6 +722,7 @@ export default function SocialPostsPage() {
           source: "facebook" as const,
           actionId: p.id,
           platform: "facebook" as const,
+          postType: p.mediaType,
           status: "scheduled" as const,
           message: p.message,
           imageUrl: urls[0],
@@ -675,6 +744,7 @@ export default function SocialPostsPage() {
             source: "crm" as const,
             actionId: row.id,
             platform: row.platform,
+            postType: row.post_type,
             status: row.status,
             message: row.message ?? "",
             imageUrl: urls[0],
@@ -699,6 +769,7 @@ export default function SocialPostsPage() {
           source: "facebook" as const,
           actionId: p.id,
           platform: "facebook" as const,
+          postType: p.mediaType,
           status: "published" as const,
           message: p.message,
           imageUrl: urls[0],
@@ -720,6 +791,7 @@ export default function SocialPostsPage() {
             source: "crm" as const,
             actionId: row.id,
             platform: row.platform,
+            postType: row.post_type,
             status: "published" as const,
             message: row.message ?? "",
             imageUrl: urls[0],
@@ -861,6 +933,10 @@ export default function SocialPostsPage() {
                       <ImageIcon className="mr-1.5 h-3.5 w-3.5" />
                       {t("tabPhoto")}
                     </TabsTrigger>
+                    <TabsTrigger value="video">
+                      <Film className="mr-1.5 h-3.5 w-3.5" />
+                      {t("tabVideo")}
+                    </TabsTrigger>
                   </TabsList>
 
                   <TabsContent value="text" className="mt-4 space-y-4">
@@ -912,7 +988,7 @@ export default function SocialPostsPage() {
                           }}
                           type="file"
                           multiple
-                          accept="image/png,image/jpeg,image/webp"
+                          accept="image/png,image/jpeg,image/webp,image/gif"
                           className="hidden"
                           onChange={(e) => {
                             const files = e.target.files;
@@ -991,7 +1067,7 @@ export default function SocialPostsPage() {
                                 className="h-28 w-full object-cover"
                               />
                               <span className="absolute left-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
-                                #{photoIdx + 1}
+                                #{photoIdx + 1}{isGifUrl(url) ? ` · ${t("gifBadge")}` : ""}
                               </span>
                               <button
                                 type="button"
@@ -1049,6 +1125,100 @@ export default function SocialPostsPage() {
                       </Label>
                       <Textarea
                         id={`cap-${draft.localId}`}
+                        rows={3}
+                        value={draft.caption}
+                        onChange={(e) =>
+                          updateDraft(draft.localId, { caption: e.target.value })
+                        }
+                        placeholder={t("captionPlaceholder")}
+                      />
+                    </div>
+                  </TabsContent>
+
+                  <TabsContent value="video" className="mt-4 space-y-4">
+                    <div className="space-y-2.5">
+                      <Label>{t("videoLabel")}</Label>
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <input
+                          ref={(el) => {
+                            videoFileInputRefs.current[draft.localId] = el;
+                          }}
+                          type="file"
+                          accept="video/mp4,video/quicktime,video/3gpp,.mp4,.mov,.3gp"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            void handleVideoFileSelected(draft.localId, f).finally(() => {
+                              e.target.value = "";
+                            });
+                          }}
+                        />
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={isUploading}
+                          onClick={() =>
+                            videoFileInputRefs.current[draft.localId]?.click()
+                          }
+                        >
+                          {isUploading ? (
+                            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                          ) : (
+                            <Upload className="mr-2 h-4 w-4" />
+                          )}
+                          {isUploading ? t("uploading") : t("uploadVideo")}
+                        </Button>
+                        <Input
+                          type="url"
+                          value={draft.videoUrl}
+                          onChange={(e) =>
+                            updateDraft(draft.localId, {
+                              videoUrl: e.target.value,
+                            })
+                          }
+                          placeholder={t("videoUrlPlaceholder")}
+                          className="flex-1"
+                        />
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        {t("videoUploadHint")}
+                      </p>
+                      {draft.videoUrl.trim() && (
+                        <div className="mt-2 overflow-hidden rounded-md border bg-muted/30 p-2">
+                          <video
+                            src={draft.videoUrl.trim()}
+                            controls
+                            playsInline
+                            className="max-h-64 w-full rounded bg-black"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {hasFb && (
+                      <div className="space-y-2">
+                        <Label htmlFor={`vtitle-${draft.localId}`}>
+                          {t("videoTitleLabel")}
+                        </Label>
+                        <Input
+                          id={`vtitle-${draft.localId}`}
+                          value={draft.videoTitle}
+                          onChange={(e) =>
+                            updateDraft(draft.localId, {
+                              videoTitle: e.target.value,
+                            })
+                          }
+                          placeholder={t("videoTitlePlaceholder")}
+                        />
+                      </div>
+                    )}
+
+                    <div className="space-y-2">
+                      <Label htmlFor={`vcap-${draft.localId}`}>
+                        {t("captionLabel")}
+                      </Label>
+                      <Textarea
+                        id={`vcap-${draft.localId}`}
                         rows={3}
                         value={draft.caption}
                         onChange={(e) =>
@@ -1341,6 +1511,12 @@ export default function SocialPostsPage() {
                                       ? t("statusScheduled")
                                       : t("statusPublished")}
                                 </Badge>
+                                {item.postType === "video" && (
+                                  <Badge variant="outline">
+                                    <Film className="mr-1 h-3 w-3" />
+                                    {t("videoTag")}
+                                  </Badge>
+                                )}
                                 {item.imageUrls && item.imageUrls.length > 1 && (
                                   <Badge variant="outline">
                                     {t("photoCountTag", {

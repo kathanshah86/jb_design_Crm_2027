@@ -1,17 +1,8 @@
 import { timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/flows/admin-client';
-import {
-  publishInstagramMultiPhotoPost,
-  publishInstagramPhotoPost,
-} from '@/lib/social/instagram';
-import {
-  FacebookPostError,
-  publishFacebookMultiPhotoPost,
-  publishFacebookPhotoPost,
-  publishFacebookTextPost,
-} from '@/lib/social/facebook';
-import { extractStoredImageUrls } from '@/lib/social/photo-helpers';
+import { FacebookPostError } from '@/lib/social/facebook';
+import { dispatchQueuedSocialRow } from '@/lib/social/dispatch-queued';
 
 function isAuthorizedCron(request: Request): { ok: boolean; configured: boolean } {
   const automationSecret = process.env.AUTOMATION_CRON_SECRET?.trim();
@@ -84,42 +75,7 @@ export async function GET(request: Request) {
     if (!claimed) continue;
 
     try {
-      let metaPostId = '';
-      let permalinkUrl: string | null = null;
-
-      const storedUrls = extractStoredImageUrls(row);
-      if (row.platform === 'instagram') {
-        const res =
-          storedUrls.length > 1
-            ? await publishInstagramMultiPhotoPost({
-                imageUrls: storedUrls,
-                caption: (row.message as string | null) ?? undefined,
-              })
-            : await publishInstagramPhotoPost({
-                imageUrl: storedUrls[0] ?? '',
-                caption: (row.message as string | null) ?? undefined,
-              });
-        metaPostId = res.id;
-        permalinkUrl = res.permalink ?? null;
-      } else if (row.post_type === 'photo') {
-        const res =
-          storedUrls.length > 1
-            ? await publishFacebookMultiPhotoPost({
-                imageUrls: storedUrls,
-                caption: (row.message as string | null) ?? undefined,
-              })
-            : await publishFacebookPhotoPost({
-                imageUrl: storedUrls[0] ?? '',
-                caption: (row.message as string | null) ?? undefined,
-              });
-        metaPostId = res.post_id || res.id;
-      } else {
-        const res = await publishFacebookTextPost({
-          message: (row.message as string) ?? '',
-          link: (row.link_url as string | null) ?? undefined,
-        });
-        metaPostId = res.id;
-      }
+      const { metaPostId, permalinkUrl } = await dispatchQueuedSocialRow(row);
 
       await admin
         .from('social_posts')

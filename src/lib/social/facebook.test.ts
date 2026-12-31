@@ -13,6 +13,7 @@ import {
   publishFacebookMultiPhotoPost,
   publishFacebookPhotoPost,
   publishFacebookTextPost,
+  publishFacebookVideoPost,
   resolveFacebookScheduleTimestamp,
 } from './facebook';
 
@@ -357,5 +358,44 @@ describe('Facebook Page posting service', () => {
       publishFacebookMultiPhotoPost({ imageUrls: eleven }),
     ).rejects.toThrow(/at most 10 photos/);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('publishes and schedules Facebook Page video posts via /{pageId}/videos', async () => {
+    const futureIso = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+    const expectedUnix = Math.floor(new Date(futureIso).getTime() / 1000);
+    let capturedBody: Record<string, unknown> | null = null;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes('?fields=access_token')) {
+          return jsonRes({ access_token: 'PAGE_TOKEN_1' });
+        }
+        expect(url).toBe('https://graph.facebook.com/v21.0/1582077818311960/videos');
+        capturedBody = JSON.parse(init?.body as string) as Record<string, unknown>;
+        return jsonRes({ id: 'fb_video_99' });
+      }),
+    );
+
+    const res = await publishFacebookVideoPost({
+      videoUrl: 'https://cdn.example.com/walkthrough.mp4',
+      title: 'Villa Tour',
+      caption: 'Full interior walkthrough',
+      scheduledAt: futureIso,
+    });
+
+    expect(res).toEqual({
+      id: 'fb_video_99',
+      scheduled: true,
+      scheduled_for: new Date(expectedUnix * 1000).toISOString(),
+    });
+    expect(capturedBody).toEqual({
+      file_url: 'https://cdn.example.com/walkthrough.mp4',
+      title: 'Villa Tour',
+      description: 'Full interior walkthrough',
+      published: false,
+      scheduled_publish_time: expectedUnix,
+      access_token: 'PAGE_TOKEN_1',
+    });
   });
 });

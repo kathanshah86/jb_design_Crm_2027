@@ -7,10 +7,12 @@ const mocks = vi.hoisted(() => ({
   publishFacebookTextPost: vi.fn(),
   publishFacebookPhotoPost: vi.fn(),
   publishFacebookMultiPhotoPost: vi.fn(),
+  publishFacebookVideoPost: vi.fn(),
   listFacebookPagePosts: vi.fn(),
   getSocialConnectionsStatus: vi.fn(),
   publishInstagramPhotoPost: vi.fn(),
   publishInstagramMultiPhotoPost: vi.fn(),
+  publishInstagramVideoPost: vi.fn(),
   supabaseFrom: vi.fn(),
 }));
 
@@ -24,6 +26,7 @@ vi.mock('@/lib/social/facebook', async (importOriginal) => ({
   publishFacebookTextPost: mocks.publishFacebookTextPost,
   publishFacebookPhotoPost: mocks.publishFacebookPhotoPost,
   publishFacebookMultiPhotoPost: mocks.publishFacebookMultiPhotoPost,
+  publishFacebookVideoPost: mocks.publishFacebookVideoPost,
   listFacebookPagePosts: mocks.listFacebookPagePosts,
   getSocialConnectionsStatus: mocks.getSocialConnectionsStatus,
 }));
@@ -32,6 +35,7 @@ vi.mock('@/lib/social/instagram', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/social/instagram')>()),
   publishInstagramPhotoPost: mocks.publishInstagramPhotoPost,
   publishInstagramMultiPhotoPost: mocks.publishInstagramMultiPhotoPost,
+  publishInstagramVideoPost: mocks.publishInstagramVideoPost,
 }));
 
 import { GET as getPosts, POST as postBatch } from './route';
@@ -75,10 +79,12 @@ describe('Social batch, Instagram, status & cron routes', () => {
     mocks.publishFacebookTextPost.mockReset();
     mocks.publishFacebookPhotoPost.mockReset();
     mocks.publishFacebookMultiPhotoPost.mockReset();
+    mocks.publishFacebookVideoPost.mockReset();
     mocks.listFacebookPagePosts.mockReset();
     mocks.getSocialConnectionsStatus.mockReset();
     mocks.publishInstagramPhotoPost.mockReset();
     mocks.publishInstagramMultiPhotoPost.mockReset();
+    mocks.publishInstagramVideoPost.mockReset();
     vi.unstubAllEnvs();
   });
 
@@ -276,5 +282,44 @@ describe('Social batch, Instagram, status & cron routes', () => {
     expect(res.status).toBe(400);
     const json = await res.json();
     expect(json.results[0].error).toMatch(/at most 10 photos/);
+  });
+
+  it('POST /api/social/posts publishes and schedules mode=video for Facebook and Instagram', async () => {
+    const supabase = makeSupabaseMock();
+    mocks.requireRole.mockResolvedValue({ userId: 'u-1', accountId: 'a-1', supabase });
+    mocks.publishFacebookVideoPost.mockResolvedValue({ id: 'fb_vid_1' });
+    mocks.publishInstagramVideoPost.mockResolvedValue({
+      id: 'ig_reel_1',
+      permalink: 'https://www.instagram.com/reel/1/',
+    });
+
+    const req = new Request('https://app.test/api/social/posts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [
+          {
+            platforms: ['facebook', 'instagram'],
+            mode: 'video',
+            video_url: 'https://cdn.example.com/tour.mp4',
+            title: 'Office Design',
+            caption: 'Full walkthrough',
+          },
+        ],
+      }),
+    });
+
+    const res = await postBatch(req);
+    expect(res.status).toBe(200);
+    expect(mocks.publishFacebookVideoPost).toHaveBeenCalledWith({
+      videoUrl: 'https://cdn.example.com/tour.mp4',
+      title: 'Office Design',
+      caption: 'Full walkthrough',
+      scheduledAt: undefined,
+    });
+    expect(mocks.publishInstagramVideoPost).toHaveBeenCalledWith({
+      videoUrl: 'https://cdn.example.com/tour.mp4',
+      caption: 'Full walkthrough',
+    });
   });
 });
