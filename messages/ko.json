@@ -1092,7 +1092,8 @@
           "email": "이메일"
         },
         "sampleName": "홍길동",
-        "sampleCompany": "예시 주식회사"
+        "sampleCompany": "예시 주식회사",
+        "csvAutoMappedHint": "CSV에서 이름 열이 감지되어 이름 변수가 CSV 값으로 자동 매핑되었습니다."
       },
       "scheduleSend": {
         "title": "검토 및 전송",

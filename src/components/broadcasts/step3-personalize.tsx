@@ -12,9 +12,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { ArrowLeft, ArrowRight, Eye, ImageIcon, Loader2 } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Eye, ImageIcon, Loader2, Sparkles } from 'lucide-react';
 import { useTranslations } from 'next-intl';
 import { extractTemplateVariables } from '@/lib/whatsapp/template-validators';
+import type { AudienceConfig } from '@/lib/broadcast-audience';
+import { autoMapCsvNameVariables } from '@/lib/broadcast-csv';
 
 type VariableType = 'static' | 'field' | 'custom_field';
 
@@ -25,6 +27,7 @@ interface VariableMapping {
 
 interface Step3Props {
   template: MessageTemplate;
+  audience?: AudienceConfig;
   variables: Record<string, VariableMapping>;
   onUpdate: (variables: Record<string, VariableMapping>) => void;
   /** Media URL for an IMAGE/VIDEO/DOCUMENT header, when the template has one. */
@@ -70,6 +73,7 @@ const SAMPLE_CONTACT: Contact = {
 
 export function Step3Personalize({
   template,
+  audience,
   variables,
   onUpdate,
   headerMediaUrl,
@@ -85,15 +89,40 @@ export function Step3Personalize({
     Map<string, string>
   >(new Map());
   const [loadingPreview, setLoadingPreview] = useState(true);
+  const [csvAutoMapped, setCsvAutoMapped] = useState(false);
+
+  const firstCsvContact =
+    audience?.type === 'csv' ? audience.csvContacts?.[0] : undefined;
 
   // Load user's custom fields + a representative contact for the
-  // live preview. Fall back to sample data if no contacts exist yet.
+  // live preview. Prefer the uploaded CSV's first row when broadcasting
+  // to a CSV audience so preview reflects CSV names immediately.
   useEffect(() => {
     let cancelled = false;
     (async () => {
       const supabase = createClient();
+      const fieldsPromise = supabase
+        .from('custom_fields')
+        .select('*')
+        .order('field_name');
+
+      if (firstCsvContact) {
+        const fieldsRes = await fieldsPromise;
+        if (cancelled) return;
+        setCustomFields(fieldsRes.data ?? []);
+        setLoadingFields(false);
+        setFirstContact({
+          ...SAMPLE_CONTACT,
+          phone: firstCsvContact.phone,
+          name: firstCsvContact.name || '',
+        });
+        setFirstContactCustomValues(new Map());
+        setLoadingPreview(false);
+        return;
+      }
+
       const [fieldsRes, contactRes] = await Promise.all([
-        supabase.from('custom_fields').select('*').order('field_name'),
+        fieldsPromise,
         supabase
           .from('contacts')
           .select('*')
@@ -127,13 +156,43 @@ export function Step3Personalize({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [audience?.type, firstCsvContact]);
 
   // Positional {{1}} or named {{customer_name}} placeholders.
-  const placeholders = useMemo(
-    () => extractTemplateVariables(template.body_text).map((k) => `{{${k}}}`),
+  const variableKeys = useMemo(
+    () => extractTemplateVariables(template.body_text),
     [template.body_text],
   );
+  const placeholders = useMemo(
+    () => variableKeys.map((k) => `{{${k}}}`),
+    [variableKeys],
+  );
+
+  // Automatically map name variables (or {{1}}) from uploaded CSV `name`
+  // column so users do not have to configure it manually.
+  useEffect(() => {
+    if (audience?.type !== 'csv') {
+      setCsvAutoMapped(false);
+      return;
+    }
+    const csvContacts = audience.csvContacts;
+    const { nextVariables, autoMappedKeys } = autoMapCsvNameVariables(
+      variableKeys,
+      variables,
+      csvContacts,
+    );
+    if (autoMappedKeys.length > 0) {
+      setCsvAutoMapped(true);
+      onUpdate(nextVariables);
+    } else if (
+      csvContacts?.some((c) => Boolean(c.name?.trim())) &&
+      variableKeys.some(
+        (k) => variables[k]?.type === 'field' && variables[k]?.value === 'name',
+      )
+    ) {
+      setCsvAutoMapped(true);
+    }
+  }, [audience?.type, audience?.csvContacts, variableKeys, variables, onUpdate]);
 
   // Templates with an IMAGE/VIDEO/DOCUMENT header need a media URL at
   // send time — Meta requires the media component on every delivery and
@@ -299,6 +358,12 @@ export function Step3Personalize({
         </div>
       ) : placeholders.length === 0 ? null : (
         <div className="space-y-4">
+          {csvAutoMapped && (
+            <div className="flex items-center gap-2 rounded-xl border border-primary/30 bg-primary/10 px-4 py-2.5 text-xs text-foreground">
+              <Sparkles className="h-4 w-4 shrink-0 text-primary" />
+              <span>{t('personalize.csvAutoMappedHint')}</span>
+            </div>
+          )}
           {placeholders.map((placeholder) => {
             const key = placeholder.replace(/^\{\{|\}\}$/g, '');
             const mapping = variables[key] ?? { type: 'static', value: '' };

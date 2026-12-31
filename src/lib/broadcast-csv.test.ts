@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { parseBroadcastCsv } from './broadcast-csv';
+import {
+  autoMapCsvNameVariables,
+  mergeCsvNamesOntoContacts,
+  parseBroadcastCsv,
+} from './broadcast-csv';
+import { normalizeKey } from '@/lib/contacts/dedupe';
+import type { Contact } from '@/types';
 
 describe('parseBroadcastCsv', () => {
   it('parses phone + name into the audience shape', () => {
@@ -133,5 +139,78 @@ describe('parseBroadcastCsv', () => {
         { phone: '+15559990000', name: 'Grace' },
       ],
     });
+  });
+});
+
+describe('autoMapCsvNameVariables', () => {
+  it('auto-maps positional {{1}} when CSV contains names and no named key matches', () => {
+    const res = autoMapCsvNameVariables(
+      ['1'],
+      {},
+      [{ phone: '+919876543210', name: 'Kathan' }],
+    );
+    expect(res).toEqual({
+      nextVariables: { '1': { type: 'field', value: 'name' } },
+      autoMappedKeys: ['1'],
+    });
+  });
+
+  it('auto-maps explicit name placeholders without overwriting user selections', () => {
+    const res = autoMapCsvNameVariables(
+      ['customer_name', '1'],
+      { customer_name: { type: 'static', value: 'Guest' } },
+      [{ phone: '+919876543210', name: 'Kathan' }],
+    );
+    expect(res).toEqual({
+      nextVariables: { customer_name: { type: 'static', value: 'Guest' } },
+      autoMappedKeys: [],
+    });
+
+    const unmappedRes = autoMapCsvNameVariables(
+      ['customer_name', 'order_id'],
+      {},
+      [{ phone: '+919876543210', name: 'Kathan' }],
+    );
+    expect(unmappedRes).toEqual({
+      nextVariables: { customer_name: { type: 'field', value: 'name' } },
+      autoMappedKeys: ['customer_name'],
+    });
+  });
+
+  it('does nothing when the CSV has no populated names', () => {
+    const current = {};
+    const res = autoMapCsvNameVariables(
+      ['1'],
+      current,
+      [{ phone: '+919876543210' }],
+    );
+    expect(res.nextVariables).toBe(current);
+    expect(res.autoMappedKeys).toEqual([]);
+  });
+});
+
+describe('mergeCsvNamesOntoContacts', () => {
+  it('prefers the uploaded CSV name over an existing blank or stale CRM contact name', () => {
+    const contacts = [
+      { id: 'c1', phone: '+919876543210', name: '' },
+      { id: 'c2', phone: '+911111111111', name: 'Old Name' },
+      { id: 'c3', phone: '+912222222222', name: 'Existing CRM Name' },
+    ] as Contact[];
+
+    const merged = mergeCsvNamesOntoContacts(
+      contacts,
+      [
+        { phone: '91 98765-43210', name: 'Kathan' },
+        { phone: '+911111111111', name: 'Fresh Csv Name' },
+        { phone: '+912222222222' },
+      ],
+      normalizeKey,
+    );
+
+    expect(merged.map((c) => c.name)).toEqual([
+      'Kathan',
+      'Fresh Csv Name',
+      'Existing CRM Name',
+    ]);
   });
 });

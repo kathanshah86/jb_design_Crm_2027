@@ -47,7 +47,7 @@ export interface ParseContactCsvResult {
 }
 
 export function parseContactCsv(text: string): ParseContactCsvResult {
-  const lines = text.trim().split(/\r?\n/);
+  const lines = text.replace(/^\uFEFF/, '').trim().split(/\r?\n/);
   if (lines.length < 2) {
     return {
       rows: [],
@@ -71,7 +71,18 @@ export function parseContactCsv(text: string): ParseContactCsvResult {
     };
   }
 
-  const nameIdx = headers.indexOf('name');
+  const nameIdx =
+    [
+      'name',
+      'full_name',
+      'full name',
+      'customer_name',
+      'customer name',
+      'first_name',
+      'first name',
+    ]
+      .map((alias) => headers.indexOf(alias))
+      .find((idx) => idx !== -1) ?? -1;
   const emailIdx = headers.indexOf('email');
   const companyIdx = headers.indexOf('company');
   const tagsIdx = headers.indexOf('tags');

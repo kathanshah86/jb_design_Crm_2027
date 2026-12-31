@@ -1092,7 +1092,8 @@
           "email": "Email"
         },
         "sampleName": "John Doe",
-        "sampleCompany": "Acme Corp"
+        "sampleCompany": "Acme Corp",
+        "csvAutoMappedHint": "Name column detected in your CSV — name variables have been automatically matched from your CSV."
       },
       "scheduleSend": {
         "title": "Review & Send",

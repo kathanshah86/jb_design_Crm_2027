@@ -12,6 +12,7 @@ import {
   type AudienceConfig,
 } from '@/lib/broadcast-audience';
 import { normalizeKey } from '@/lib/contacts/dedupe';
+import { mergeCsvNamesOntoContacts } from '@/lib/broadcast-csv';
 import {
   acquireWizardDeliveryLease,
   renewWizardDeliveryLease,
@@ -270,6 +271,20 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
       if (key) byKey.set(key, c);
     }
 
+    // Backfill blank names on existing CRM contacts when the uploaded CSV
+    // provides a name for that phone number.
+    for (const [key, contact] of byKey.entries()) {
+      const csvName = uniqueByKey.get(key)?.name?.trim();
+      if (csvName && !contact.name?.trim()) {
+        await supabase
+          .from('contacts')
+          .update({ name: csvName })
+          .eq('account_id', accountId)
+          .eq('id', contact.id);
+        byKey.set(key, { ...contact, name: csvName });
+      }
+    }
+
     // Insert only missing contacts, in one batch per 200 rows (PostgREST
     // has a default payload cap — 200 keeps individual requests small).
     const missing = keys
@@ -279,7 +294,7 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
         user_id: user.id,
         account_id: accountId,
         phone: row.phone,
-        name: row.name ?? null,
+        name: row.name?.trim() || null,
       }));
 
     const INSERT_CHUNK = 200;
@@ -298,10 +313,13 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
       }
     }
 
-    // Preserve input order so analytics roughly matches the CSV order.
-    return keys
+    // Preserve input order so analytics roughly matches the CSV order, and
+    // always prefer the CSV's name in-memory for template personalization.
+    const ordered = keys
       .map((k) => byKey.get(k))
       .filter((c): c is Contact => Boolean(c));
+
+    return mergeCsvNamesOntoContacts(ordered, csvRows, normalizeKey);
   }
 
   async function createAndSendBroadcast(payload: BroadcastPayload): Promise<BroadcastSendOutcome> {

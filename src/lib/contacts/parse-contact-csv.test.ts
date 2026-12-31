@@ -88,4 +88,24 @@ describe('parseContactCsv', () => {
       ],
     });
   });
+
+  it('strips a leading UTF-8 BOM and recognizes common name column aliases', () => {
+    const csv = `\uFEFFphone,Customer Name
++919876543210,Kathan Shah`;
+
+    expect(parseContactCsv(csv)).toEqual({
+      hasPhoneColumn: true,
+      hasTagsColumn: false,
+      hasCompanyColumn: false,
+      rows: [
+        {
+          phone: '+919876543210',
+          name: 'Kathan Shah',
+          email: undefined,
+          company: undefined,
+          tagNames: [],
+        },
+      ],
+    });
+  });
 });

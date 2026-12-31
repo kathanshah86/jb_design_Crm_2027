@@ -1092,7 +1092,8 @@
           "email": "E-mail"
         },
         "sampleName": "João Silva",
-        "sampleCompany": "Empresa Exemplo Ltda."
+        "sampleCompany": "Empresa Exemplo Ltda.",
+        "csvAutoMappedHint": "Coluna de nome detectada no seu CSV — as variáveis de nome foram associadas automaticamente ao seu CSV."
       },
       "scheduleSend": {
         "title": "Revisar e enviar",

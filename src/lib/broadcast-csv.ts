@@ -21,11 +21,113 @@
 
 import { dedupeByPhone } from '@/lib/contacts/dedupe';
 import { parseContactCsv } from '@/lib/contacts/parse-contact-csv';
+import type { Contact } from '@/types';
 
 /** The shape the wizard hands to `createAndSendBroadcast`. */
 export interface BroadcastCsvContact {
   phone: string;
   name?: string;
+}
+
+export interface BroadcastVariableMapping {
+  type: 'static' | 'field' | 'custom_field';
+  value: string;
+}
+
+const NAME_VARIABLE_KEYS = new Set([
+  'name',
+  'full_name',
+  'fullname',
+  'customer_name',
+  'customername',
+  'first_name',
+  'firstname',
+  'contact_name',
+  'contactname',
+  'client_name',
+  'clientname',
+]);
+
+/**
+ * Automatically map unmapped name placeholders (or positional `{{1}}` when
+ * no explicit name key exists) to `Contact Field -> Name` whenever an
+ * uploaded CSV supplies a `name` column with values. Never overwrites a
+ * variable the user has already configured.
+ */
+export function autoMapCsvNameVariables(
+  variableKeys: string[],
+  currentVariables: Record<string, BroadcastVariableMapping>,
+  csvContacts?: BroadcastCsvContact[],
+): {
+  nextVariables: Record<string, BroadcastVariableMapping>;
+  autoMappedKeys: string[];
+} {
+  const hasCsvNames = Boolean(csvContacts?.some((c) => Boolean(c.name?.trim())));
+  if (!hasCsvNames || variableKeys.length === 0) {
+    return { nextVariables: currentVariables, autoMappedKeys: [] };
+  }
+
+  const normalizedKeys = variableKeys.map((k) => ({
+    raw: k,
+    lower: k.trim().toLowerCase(),
+  }));
+
+  const explicitNameTargets = normalizedKeys.filter(({ lower }) =>
+    NAME_VARIABLE_KEYS.has(lower),
+  );
+  const targets =
+    explicitNameTargets.length > 0
+      ? explicitNameTargets
+      : normalizedKeys.filter(({ lower }) => lower === '1');
+
+  const autoMappedKeys: string[] = [];
+  const nextVariables: Record<string, BroadcastVariableMapping> = {
+    ...currentVariables,
+  };
+
+  for (const { raw } of targets) {
+    const existing = nextVariables[raw];
+    if (!existing || !existing.value?.trim()) {
+      nextVariables[raw] = { type: 'field', value: 'name' };
+      autoMappedKeys.push(raw);
+    }
+  }
+
+  return {
+    nextVariables: autoMappedKeys.length > 0 ? nextVariables : currentVariables,
+    autoMappedKeys,
+  };
+}
+
+/**
+ * Overlay non-empty CSV names onto resolved `Contact` records so template
+ * variable substitution always uses the name uploaded in the CSV (even if
+ * the phone number already existed in CRM with a blank or different name).
+ */
+export function mergeCsvNamesOntoContacts(
+  contacts: Contact[],
+  csvRows: BroadcastCsvContact[],
+  normalizePhoneKey: (phone: string) => string,
+): Contact[] {
+  if (contacts.length === 0 || csvRows.length === 0) return contacts;
+
+  const csvNameByKey = new Map<string, string>();
+  for (const row of csvRows) {
+    const key = normalizePhoneKey(row.phone);
+    const trimmed = row.name?.trim();
+    if (key && trimmed && !csvNameByKey.has(key)) {
+      csvNameByKey.set(key, trimmed);
+    }
+  }
+
+  if (csvNameByKey.size === 0) return contacts;
+
+  return contacts.map((contact) => {
+    const key = normalizePhoneKey(contact.phone ?? '');
+    const csvName = key ? csvNameByKey.get(key) : undefined;
+    if (!csvName) return contact;
+    return { ...contact, name: csvName };
+  });
 }
 
 export type BroadcastCsvError =
