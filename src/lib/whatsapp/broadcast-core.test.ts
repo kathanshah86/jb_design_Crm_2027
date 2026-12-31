@@ -2,9 +2,12 @@ import { describe, it, expect, vi } from 'vitest';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   createBroadcast,
+  deliverBroadcast,
   finalizeBroadcastStatus,
+  isRateLimitError,
   BroadcastError,
 } from './broadcast-core';
+import * as metaApi from '@/lib/whatsapp/meta-api';
 
 // Contact resolution and token decryption are exercised elsewhere — stub
 // them so these tests focus on the persistence boundary.
@@ -291,5 +294,130 @@ describe('finalizeBroadcastStatus', () => {
       'b-1',
     );
     expect(writes.update?.status).toBe('sent');
+  });
+});
+
+describe('deliverBroadcast safeguards', () => {
+  it('recognizes Meta rate limit error messages', () => {
+    expect(isRateLimitError('[130429] Rate limit hit: too many messages')).toBe(true);
+    expect(isRateLimitError('[131026] Message Undeliverable')).toBe(false);
+    expect(isRateLimitError(null)).toBe(false);
+  });
+
+  it('stops cleanly when soft time budget is exhausted, leaving remaining recipients pending', async () => {
+    const spy = vi
+      .spyOn(metaApi, 'sendTemplateMessage')
+      .mockResolvedValue({ messageId: 'wamid-1' });
+    const updatedIds: string[] = [];
+    const recipientDb = {
+      from(table: string) {
+        let eqStatus: string | null = null;
+        const b: Record<string, unknown> = {
+          select: () => b,
+          eq: (col: string, val: unknown) => {
+            if (col === 'status') eqStatus = val as string;
+            if (table === 'broadcast_recipients' && col === 'id') {
+              updatedIds.push(String(val));
+            }
+            return b;
+          },
+          update: () => b,
+          then: (resolve: (r: { count: number; error: null }) => unknown) =>
+            resolve({ count: eqStatus === 'pending' ? 2 : 1, error: null }),
+        };
+        return b;
+      },
+    } as unknown as SupabaseClient;
+
+    const ticks = [1000, 1200, 1600];
+    let tickIdx = 0;
+    const result = await deliverBroadcast(
+      recipientDb,
+      {
+        broadcastId: 'b-budget',
+        templateName: 'promo',
+        templateLanguage: 'en_US',
+        phoneNumberId: 'pn-1',
+        accessToken: 'tok',
+        templateRow: null,
+        rejected: 0,
+        planned: [
+          { recipientRowId: 'r1', phone: '919999999901', params: ['A'] },
+          { recipientRowId: 'r2', phone: '919999999902', params: ['B'] },
+          { recipientRowId: 'r3', phone: '919999999903', params: ['C'] },
+        ],
+      },
+      {
+        concurrency: 1,
+        batchDelayMs: 0,
+        checkWebhookRateLimitEvery: 0,
+        maxDurationMs: 500,
+        now: () => ticks[Math.min(tickIdx++, ticks.length - 1)],
+      },
+    );
+
+    expect(result.stoppedReason).toBe('time_budget');
+    expect(result.attempted).toBe(1);
+    expect(updatedIds).toEqual(['r1']);
+    spy.mockRestore();
+  });
+
+  it('circuit-breaks cleanly on consecutive 130429 rate-limit failures', async () => {
+    const spy = vi
+      .spyOn(metaApi, 'sendTemplateMessage')
+      .mockRejectedValue(
+        new Error('[130429] Rate limit hit: too many messages sent'),
+      );
+    const updatedIds: string[] = [];
+    const recipientDb = {
+      from(table: string) {
+        let eqStatus: string | null = null;
+        const b: Record<string, unknown> = {
+          select: () => b,
+          eq: (col: string, val: unknown) => {
+            if (col === 'status') eqStatus = val as string;
+            if (table === 'broadcast_recipients' && col === 'id') {
+              updatedIds.push(String(val));
+            }
+            return b;
+          },
+          update: () => b,
+          then: (resolve: (r: { count: number; error: null }) => unknown) =>
+            resolve({ count: eqStatus === 'pending' ? 2 : 3, error: null }),
+        };
+        return b;
+      },
+    } as unknown as SupabaseClient;
+
+    const result = await deliverBroadcast(
+      recipientDb,
+      {
+        broadcastId: 'b-rl',
+        templateName: 'promo',
+        templateLanguage: 'en_US',
+        phoneNumberId: 'pn-1',
+        accessToken: 'tok',
+        templateRow: null,
+        rejected: 0,
+        planned: [
+          { recipientRowId: 'r1', phone: '919999999901', params: [] },
+          { recipientRowId: 'r2', phone: '919999999902', params: [] },
+          { recipientRowId: 'r3', phone: '919999999903', params: [] },
+          { recipientRowId: 'r4', phone: '919999999904', params: [] },
+          { recipientRowId: 'r5', phone: '919999999905', params: [] },
+        ],
+      },
+      {
+        concurrency: 1,
+        batchDelayMs: 0,
+        checkWebhookRateLimitEvery: 0,
+      },
+    );
+
+    expect(result.stoppedReason).toBe('rate_limit');
+    expect(result.attempted).toBe(3);
+    expect(result.failed).toBe(3);
+    expect(updatedIds).toEqual(['r1', 'r2', 'r3']);
+    spy.mockRestore();
   });
 });

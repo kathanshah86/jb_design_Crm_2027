@@ -79,6 +79,73 @@ export interface CreatedBroadcastPlan extends BroadcastPlan {
 }
 
 const MAX_RECIPIENTS = 1000;
+const DEFAULT_MAX_DURATION_MS = 220_000;
+const DEFAULT_CONCURRENCY = 5;
+const DEFAULT_BATCH_DELAY_MS = 300;
+const DEFAULT_CONSECUTIVE_RATE_LIMIT_STOP = 3;
+const DEFAULT_WEBHOOK_CHECK_EVERY = 20;
+const DEFAULT_WEBHOOK_RATE_LIMIT_STOP = 5;
+
+export interface DeliverBroadcastOptions {
+  /** Soft wall-clock budget so server passes exit cleanly before Vercel timeout. */
+  maxDurationMs?: number;
+  /** Parallel Meta requests per micro-batch. */
+  concurrency?: number;
+  /** Pause between micro-batches (ms). */
+  batchDelayMs?: number;
+  /** Check DB for async webhook 130429 failures every N recipients (0 disables). */
+  checkWebhookRateLimitEvery?: number;
+  /** Pause if Meta returns this many consecutive/webhook rate-limit errors. */
+  rateLimitStopThreshold?: number;
+  now?: () => number;
+}
+
+export interface DeliverBroadcastResult {
+  attempted: number;
+  sent: number;
+  failed: number;
+  stoppedReason: 'completed' | 'time_budget' | 'rate_limit';
+}
+
+/** True when Meta rejected the message due to throughput or 24h tier limits (130429 / 429). */
+export function isRateLimitError(message: string | null | undefined): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('130429') ||
+    lower.includes('80007') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many messages')
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function hasRecentWebhookRateLimit(
+  db: SupabaseClient,
+  broadcastId: string,
+  sinceIso: string,
+  threshold: number,
+): Promise<boolean> {
+  try {
+    const query = db
+      .from('broadcast_recipients')
+      .select('error_message, sent_at')
+      .eq('broadcast_id', broadcastId)
+      .eq('status', 'failed');
+    if (typeof query.gte !== 'function') return false;
+    const { data } = await query.gte('sent_at', sinceIso).limit(50);
+    if (!Array.isArray(data)) return false;
+    const rateLimitedCount = data.filter((row: { error_message?: string | null }) =>
+      isRateLimitError(row?.error_message),
+    ).length;
+    return rateLimitedCount >= threshold;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Validate + persist a broadcast, resolving each recipient to a
@@ -266,9 +333,30 @@ export async function createBroadcast(
  */
 export async function deliverBroadcast(
   db: SupabaseClient,
-  plan: BroadcastPlan
-): Promise<void> {
-  for (const recipient of plan.planned) {
+  plan: BroadcastPlan,
+  options: DeliverBroadcastOptions = {},
+): Promise<DeliverBroadcastResult> {
+  const now = options.now ?? (() => Date.now());
+  const startedAtMs = now();
+  const startedAtIso = new Date(startedAtMs).toISOString();
+  const maxDurationMs = options.maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
+  const concurrency = Math.max(1, options.concurrency ?? DEFAULT_CONCURRENCY);
+  const batchDelayMs = options.batchDelayMs ?? DEFAULT_BATCH_DELAY_MS;
+  const checkWebhookEvery =
+    options.checkWebhookRateLimitEvery ?? DEFAULT_WEBHOOK_CHECK_EVERY;
+  const webhookStopThreshold =
+    options.rateLimitStopThreshold ?? DEFAULT_WEBHOOK_RATE_LIMIT_STOP;
+
+  let attempted = 0;
+  let sent = 0;
+  let failed = 0;
+  let consecutiveRateLimits = 0;
+  let sinceLastWebhookCheck = 0;
+  let stoppedReason: DeliverBroadcastResult['stoppedReason'] = 'completed';
+
+  const sendOne = async (
+    recipient: PlannedRecipient,
+  ): Promise<{ ok: boolean; rateLimited: boolean }> => {
     const variants = phoneVariants(recipient.phone);
     let sentMessageId: string | null = null;
     let lastError: string | null = null;
@@ -308,18 +396,71 @@ export async function deliverBroadcast(
           error_message: null,
         })
         .eq('id', recipient.recipientRowId);
-    } else {
-      await db
-        .from('broadcast_recipients')
-        .update({
-          status: 'failed',
-          error_message: lastError || 'Unknown error',
-        })
-        .eq('id', recipient.recipientRowId);
+      return { ok: true, rateLimited: false };
+    }
+
+    await db
+      .from('broadcast_recipients')
+      .update({
+        status: 'failed',
+        error_message: lastError || 'Unknown error',
+      })
+      .eq('id', recipient.recipientRowId);
+    return { ok: false, rateLimited: isRateLimitError(lastError) };
+  };
+
+  for (let i = 0; i < plan.planned.length; i += concurrency) {
+    if (maxDurationMs > 0 && now() - startedAtMs >= maxDurationMs) {
+      stoppedReason = 'time_budget';
+      break;
+    }
+
+    if (
+      checkWebhookEvery > 0 &&
+      sinceLastWebhookCheck >= checkWebhookEvery
+    ) {
+      sinceLastWebhookCheck = 0;
+      const webhookLimited = await hasRecentWebhookRateLimit(
+        db,
+        plan.broadcastId,
+        startedAtIso,
+        webhookStopThreshold,
+      );
+      if (webhookLimited) {
+        stoppedReason = 'rate_limit';
+        break;
+      }
+    }
+
+    const slice = plan.planned.slice(i, i + concurrency);
+    const outcomes = await Promise.all(slice.map(sendOne));
+
+    for (const outcome of outcomes) {
+      attempted += 1;
+      sinceLastWebhookCheck += 1;
+      if (outcome.ok) {
+        sent += 1;
+        consecutiveRateLimits = 0;
+      } else {
+        failed += 1;
+        if (outcome.rateLimited) {
+          consecutiveRateLimits += 1;
+        }
+      }
+    }
+
+    if (consecutiveRateLimits >= DEFAULT_CONSECUTIVE_RATE_LIMIT_STOP) {
+      stoppedReason = 'rate_limit';
+      break;
+    }
+
+    if (batchDelayMs > 0 && i + concurrency < plan.planned.length) {
+      await sleep(batchDelayMs);
     }
   }
 
   await finalizeBroadcastStatus(db, plan.broadcastId);
+  return { attempted, sent, failed, stoppedReason };
 }
 
 /**

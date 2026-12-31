@@ -157,4 +157,49 @@ describe('broadcast scheduling helpers', () => {
     expect(mocks.releaseBroadcastDelivery).toHaveBeenCalledWith(db, 'bc-broken');
     expect(statusUpdates).toContainEqual({ id: 'bc-broken', status: 'failed' });
   });
+
+  it('continues unlocked sending campaigns when continueSending is enabled and no rate limit paused them', async () => {
+    const db = {
+      from: vi.fn((table: string) => {
+        let eqStatus: string | null = null;
+        const chain: Record<string, unknown> = {
+          select: vi.fn(() => chain),
+          eq: vi.fn((col: string, val: unknown) => {
+            if (col === 'status') eqStatus = String(val);
+            return chain;
+          }),
+          lte: vi.fn(() => chain),
+          gte: vi.fn(() => chain),
+          is: vi.fn(() => chain),
+          order: vi.fn(() => chain),
+          limit: vi.fn(async () => {
+            if (table === 'broadcasts' && eqStatus === 'sending') {
+              return { data: [{ id: 'bc-cont', account_id: 'acct-1' }], error: null };
+            }
+            return { data: [], error: null };
+          }),
+          update: vi.fn(() => chain),
+          then: (resolve: (v: { error: null }) => unknown) => resolve({ error: null }),
+        };
+        return chain;
+      }),
+    } as unknown as SupabaseClient;
+
+    mocks.claimBroadcastDelivery.mockResolvedValueOnce(true);
+    mocks.planBroadcastResume.mockResolvedValueOnce({
+      plan: { broadcastId: 'bc-cont', planned: [] },
+      remaining: 0,
+      unsendable: 0,
+    });
+    mocks.markBroadcastSending.mockResolvedValue(undefined);
+    mocks.deliverBroadcast.mockResolvedValue(undefined);
+    mocks.releaseBroadcastDelivery.mockResolvedValue(undefined);
+
+    const summary = await dispatchDueBroadcasts(db, {
+      now: new Date('2026-12-31T12:00:00Z'),
+      continueSending: true,
+    });
+
+    expect(summary.startedIds).toEqual(['bc-cont']);
+  });
 });

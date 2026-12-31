@@ -5,6 +5,7 @@ import {
   BroadcastError,
   deliverBroadcast,
   finalizeBroadcastStatus,
+  isRateLimitError,
 } from '@/lib/whatsapp/broadcast-core';
 import {
   claimBroadcastDelivery,
@@ -81,8 +82,30 @@ export function isBroadcastCronAuthorized(request: Request): {
   return { ok, configured: true };
 }
 
+async function hasRecentRateLimitPause(
+  admin: SupabaseClient,
+  broadcastId: string,
+  now: Date,
+): Promise<boolean> {
+  const cutoff = new Date(now.getTime() - 30 * 60 * 1000).toISOString();
+  const { data, error } = await admin
+    .from('broadcast_recipients')
+    .select('error_message')
+    .eq('broadcast_id', broadcastId)
+    .eq('status', 'failed')
+    .gte('sent_at', cutoff)
+    .limit(20);
+  if (error || !Array.isArray(data)) return false;
+  const rateLimited = data.filter((row: { error_message?: string | null }) =>
+    isRateLimitError(row?.error_message),
+  ).length;
+  return rateLimited >= 5;
+}
+
 /**
  * Claim and dispatch all scheduled broadcasts whose `scheduled_at <= now`.
+ * When `continueSending` is true, also resumes unlocked `'sending'`
+ * campaigns in safe server chunks unless Meta recently rate-limited them.
  * When `scheduleBackground` is supplied (e.g. Next's `after()`), the HTTP
  * handler returns fast while recipient fan-out finishes server-side; without
  * it, delivery runs inline (useful for tests or CLI scripts).
@@ -93,6 +116,7 @@ export async function dispatchDueBroadcasts(
     accountId?: string;
     limit?: number;
     now?: Date;
+    continueSending?: boolean;
     scheduleBackground?: (task: () => Promise<void>) => void;
   } = {},
 ): Promise<DueBroadcastDispatchSummary> {
@@ -116,7 +140,34 @@ export async function dispatchDueBroadcasts(
     throw new BroadcastError('internal', error.message, 500);
   }
 
-  const rows = (dueRows ?? []) as Array<{ id: string; account_id: string }>;
+  let rows = (dueRows ?? []) as Array<{ id: string; account_id: string }>;
+
+  if (options.continueSending && rows.length < limit) {
+    let sendingQuery = admin
+      .from('broadcasts')
+      .select('id, account_id')
+      .eq('status', 'sending')
+      .is('delivery_locked_at', null)
+      .is('delivery_lease_until', null)
+      .order('updated_at', { ascending: true })
+      .limit(limit - rows.length);
+
+    if (options.accountId) {
+      sendingQuery = sendingQuery.eq('account_id', options.accountId);
+    }
+
+    const { data: sendingRows } = await sendingQuery;
+    if (Array.isArray(sendingRows) && sendingRows.length > 0) {
+      const seen = new Set(rows.map((r) => r.id));
+      for (const candidate of sendingRows as Array<{ id: string; account_id: string }>) {
+        if (seen.has(candidate.id)) continue;
+        if (await hasRecentRateLimitPause(admin, candidate.id, now)) continue;
+        seen.add(candidate.id);
+        rows = [...rows, candidate];
+      }
+    }
+  }
+
   const startedIds: string[] = [];
   const skippedIds: string[] = [];
   const failedIds: string[] = [];

@@ -20,6 +20,7 @@ export async function POST() {
     const summary = await dispatchDueBroadcasts(admin, {
       accountId,
       limit: 5,
+      continueSending: true,
       scheduleBackground: (task) => after(task),
     });
     return NextResponse.json({ ok: true, ...summary });

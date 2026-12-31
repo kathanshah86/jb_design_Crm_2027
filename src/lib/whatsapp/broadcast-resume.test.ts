@@ -6,6 +6,7 @@ import {
   claimBroadcastDelivery,
   planBroadcastResume,
   releaseBroadcastDelivery,
+  summarizeBroadcastFailures,
   RESUME_MAX_PER_REQUEST,
   RESUME_MAX_SCAN_PAGES,
 } from './broadcast-resume';
@@ -109,6 +110,34 @@ describe('claimBroadcastDelivery', () => {
     const calls: ClaimCall[] = [];
     await claimBroadcastDelivery(claimDb([], calls), 'acct-9', 'bc-1');
     expect(calls[0].filters.account_id).toBe('acct-9');
+  });
+
+  it('uses the shorter 6-minute stale cutoff when force is true', async () => {
+    const calls: ClaimCall[] = [];
+    await claimBroadcastDelivery(
+      claimDb([{ id: 'bc-1' }], calls),
+      'acct-1',
+      'bc-1',
+      new Date('2026-08-11T12:00:00Z'),
+      { force: true },
+    );
+    expect(calls[0].or).toContain('2026-08-11T11:54:00.000Z');
+  });
+});
+
+describe('summarizeBroadcastFailures', () => {
+  it('groups failed recipients by error message and flags Meta rate limits', () => {
+    expect(
+      summarizeBroadcastFailures([
+        { status: 'delivered', error_message: null },
+        { status: 'failed', error_message: '[130429] Rate limit hit' },
+        { status: 'failed', error_message: '[131026] Message Undeliverable' },
+        { status: 'failed', error_message: '[130429] Rate limit hit' },
+      ]),
+    ).toEqual([
+      { error: '[130429] Rate limit hit', count: 2, isRateLimit: true },
+      { error: '[131026] Message Undeliverable', count: 1, isRateLimit: false },
+    ]);
   });
 });
 

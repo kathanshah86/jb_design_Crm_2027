@@ -18,7 +18,11 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-import { BroadcastError, type BroadcastPlan } from '@/lib/whatsapp/broadcast-core';
+import {
+  BroadcastError,
+  isRateLimitError,
+  type BroadcastPlan,
+} from '@/lib/whatsapp/broadcast-core';
 import { DELIVERY_LOCK_STALE_MS } from '@/lib/whatsapp/broadcast-delivery-lease';
 import { chunk } from '@/lib/supabase/paged-query';
 import { decrypt } from '@/lib/whatsapp/encryption';
@@ -36,15 +40,44 @@ export const RESUME_SCOPES: readonly ResumeScope[] = [
 
 /**
  * Recipients delivered per resume request. One pass runs inside
- * `after()`, so it is bounded by the host's function timeout — the cap
- * keeps a 5 000-recipient backlog from being one un-completable unit
- * of work. Whatever is left stays 'pending' and the caller is told how
- * many, so the UI can offer Resume again. Matches the public API's
- * per-request recipient cap.
+ * `after()`, so it is bounded by the host's function timeout (`maxDuration = 300s`).
+ * At ~250 recipients per pass (5 concurrent sends with pacing), a chunk finishes
+ * in ~30–60s cleanly before Vercel can kill the process and orphan the lock.
  */
-export const RESUME_MAX_PER_REQUEST = 1000;
+export const RESUME_MAX_PER_REQUEST = 250;
 
 export const RESUME_MAX_SCAN_PAGES = 25;
+
+/**
+ * Forced reclaim window for operators manually unlocking a pass whose
+ * serverless function hit `maxDuration = 300s` (5 min) without running `finally`.
+ */
+export const DELIVERY_FORCE_STALE_MS = 6 * 60 * 1000;
+
+export interface BroadcastFailureGroup {
+  error: string;
+  count: number;
+  isRateLimit: boolean;
+}
+
+/** Group failed recipient error messages by exact text, largest group first. */
+export function summarizeBroadcastFailures(
+  recipients: ReadonlyArray<{ status: string; error_message?: string | null }>,
+): BroadcastFailureGroup[] {
+  const counts = new Map<string, number>();
+  for (const r of recipients) {
+    if (r.status !== 'failed') continue;
+    const msg = r.error_message?.trim() || 'Unknown error';
+    counts.set(msg, (counts.get(msg) ?? 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([error, count]) => ({
+      error,
+      count,
+      isRateLimit: isRateLimitError(error),
+    }))
+    .sort((a, b) => b.count - a.count || a.error.localeCompare(b.error));
+}
 
 function scopeStatuses(scope: ResumeScope): string[] {
   if (scope === 'pending') return ['pending'];
@@ -64,11 +97,13 @@ export async function claimBroadcastDelivery(
   db: SupabaseClient,
   accountId: string,
   broadcastId: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options: { force?: boolean } = {},
 ): Promise<boolean> {
-  const staleCutoff = new Date(
-    now.getTime() - DELIVERY_LOCK_STALE_MS
-  ).toISOString();
+  const staleWindowMs = options.force
+    ? DELIVERY_FORCE_STALE_MS
+    : DELIVERY_LOCK_STALE_MS;
+  const staleCutoff = new Date(now.getTime() - staleWindowMs).toISOString();
 
   const { data, error } = await db
     .from('broadcasts')

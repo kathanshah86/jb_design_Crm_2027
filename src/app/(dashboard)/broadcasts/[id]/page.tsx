@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { fetchAllPages } from '@/lib/supabase/paged-query';
@@ -36,6 +36,9 @@ import {
   PlayCircle,
   RotateCcw,
   CalendarClock,
+  Pause,
+  AlertTriangle,
+  Unlock,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -43,6 +46,7 @@ import {
   getRecipientStatus,
 } from '@/lib/broadcast-status';
 import { isBroadcastDeliveryInFlight } from '@/lib/whatsapp/broadcast-delivery-lease';
+import { summarizeBroadcastFailures } from '@/lib/whatsapp/broadcast-resume';
 import { useTranslations } from 'next-intl';
 
 interface StatCardProps {
@@ -166,8 +170,12 @@ export default function BroadcastDetailPage() {
   const [deleting, setDeleting] = useState(false);
   const [deliveryInFlight, setDeliveryInFlight] = useState(false);
   const [resumingScope, setResumingScope] = useState<
-    'pending' | 'failed' | null
+    'pending' | 'failed' | 'all' | null
   >(null);
+  const [autoContinue, setAutoContinue] = useState(false);
+  const [rateLimitPaused, setRateLimitPaused] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(200);
+  const baselineRateLimitRef = useRef<number | null>(null);
 
   const fetchData = useCallback(async () => {
     try {
@@ -249,6 +257,22 @@ export default function BroadcastDetailPage() {
     [recipients, statusFilter],
   );
 
+  const failureSummary = useMemo(
+    () => summarizeBroadcastFailures(recipients),
+    [recipients],
+  );
+  const rateLimitFailCount = useMemo(
+    () =>
+      failureSummary
+        .filter((g) => g.isRateLimit)
+        .reduce((sum, g) => sum + g.count, 0),
+    [failureSummary],
+  );
+
+  useEffect(() => {
+    setVisibleCount(200);
+  }, [statusFilter]);
+
   function handleExport() {
     if (!broadcast) return;
     const header = [
@@ -282,46 +306,59 @@ export default function BroadcastDetailPage() {
    * stuck 'sending'. This is the recovery, and the same call retries
    * failed recipients.
    */
-  async function handleResume(scope: 'pending' | 'failed') {
-    setResumingScope(scope);
-    try {
-      const res = await fetch(`/api/whatsapp/broadcast/${broadcastId}/resume`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scope }),
-      });
-      const payload = await res.json().catch(() => ({}));
+  const handleResume = useCallback(
+    async (
+      scope: 'pending' | 'failed' | 'all',
+      options: { force?: boolean; enableAutoContinue?: boolean } = {},
+    ) => {
+      setResumingScope(scope);
+      setRateLimitPaused(false);
+      if (options.enableAutoContinue) {
+        baselineRateLimitRef.current = rateLimitFailCount;
+        setAutoContinue(true);
+      }
+      try {
+        const res = await fetch(`/api/whatsapp/broadcast/${broadcastId}/resume`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scope, force: options.force === true }),
+        });
+        const payload = await res.json().catch(() => ({}));
 
-      if (!res.ok) {
+        if (!res.ok) {
+          if (options.enableAutoContinue) setAutoContinue(false);
+          toast.error(
+            t('toastResumeFailed', {
+              error: payload?.error || `HTTP ${res.status}`,
+            }),
+          );
+          return;
+        }
+
+        toast.success(
+          payload.remaining > 0
+            ? t('toastResumeStartedCapped', {
+                count: payload.resuming,
+                remaining: payload.remaining,
+              })
+            : t('toastResumeStarted', { count: payload.resuming }),
+        );
+        // Delivery runs server-side after the 202, so the counts here are
+        // a snapshot — reload to pick up the first of it.
+        await fetchData();
+      } catch (err) {
+        if (options.enableAutoContinue) setAutoContinue(false);
         toast.error(
           t('toastResumeFailed', {
-            error: payload?.error || `HTTP ${res.status}`,
+            error: err instanceof Error ? err.message : t('unknownError'),
           }),
         );
-        return;
+      } finally {
+        setResumingScope(null);
       }
-
-      toast.success(
-        payload.remaining > 0
-          ? t('toastResumeStartedCapped', {
-              count: payload.resuming,
-              remaining: payload.remaining,
-            })
-          : t('toastResumeStarted', { count: payload.resuming }),
-      );
-      // Delivery runs server-side after the 202, so the counts here are
-      // a snapshot — reload to pick up the first of it.
-      await fetchData();
-    } catch (err) {
-      toast.error(
-        t('toastResumeFailed', {
-          error: err instanceof Error ? err.message : t('unknownError'),
-        }),
-      );
-    } finally {
-      setResumingScope(null);
-    }
-  }
+    },
+    [broadcastId, fetchData, rateLimitFailCount, t],
+  );
 
   async function handleDelete() {
     setDeleting(true);
@@ -342,6 +379,43 @@ export default function BroadcastDetailPage() {
     toast.success(t('toastDeleted'));
     router.push('/broadcasts');
   }
+
+  const pendingCount = useMemo(
+    () => recipients.filter((r) => r.status === 'pending').length,
+    [recipients],
+  );
+
+  useEffect(() => {
+    if (!autoContinue || !broadcast || broadcast.status === 'scheduled') return;
+    if (
+      baselineRateLimitRef.current !== null &&
+      rateLimitFailCount > baselineRateLimitRef.current
+    ) {
+      setAutoContinue(false);
+      setRateLimitPaused(true);
+      toast.error(t('rateLimitAutoPaused'));
+      return;
+    }
+    if (pendingCount === 0) {
+      setAutoContinue(false);
+      return;
+    }
+    if (!deliveryInFlight && resumingScope === null) {
+      const timer = setTimeout(() => {
+        void handleResume('pending');
+      }, 2000);
+      return () => clearTimeout(timer);
+    }
+  }, [
+    autoContinue,
+    broadcast,
+    deliveryInFlight,
+    handleResume,
+    pendingCount,
+    rateLimitFailCount,
+    resumingScope,
+    t,
+  ]);
 
   if (loading) {
     return (
@@ -364,12 +438,17 @@ export default function BroadcastDetailPage() {
 
   const status = getBroadcastStatus(broadcast.status);
 
-  const pendingCount = recipients.filter((r) => r.status === 'pending').length;
   const retryableCount = recipients.filter((r) => r.status === 'failed').length;
-  // A campaign whose tab went away sits in 'sending' with recipients
-  // still pending and nothing left to move them. Name that state rather
-  // than leaving a permanently pulsing "sending" badge.
+  const unfinishedCount = pendingCount + retryableCount;
+  const totalCount = recipients.length || broadcast.total_recipients;
+  const processedCount = Math.max(0, totalCount - pendingCount);
+  // A campaign whose tab or serverless pass stopped sits in 'sending' with
+  // recipients still pending. Name that state rather than leaving a stuck spinner.
   const isStalled = broadcast.status === 'sending' && pendingCount > 0;
+  const lockAgeMs = broadcast.delivery_locked_at
+    ? Date.now() - Date.parse(broadcast.delivery_locked_at)
+    : 0;
+  const canForceUnlock = deliveryInFlight && Number.isFinite(lockAgeMs) && lockAgeMs >= 6 * 60 * 1000;
 
   const funnelSteps: FunnelStep[] = [
     { label: t('stats.sent'), value: broadcast.sent_count, color: 'bg-primary' },
@@ -502,25 +581,72 @@ export default function BroadcastDetailPage() {
         </div>
       )}
 
-      {/* Resume / retry (issue #472). Only rendered when there is
-          actually something outstanding (not for upcoming scheduled runs). */}
-      {broadcast.status !== 'scheduled' && !deliveryInFlight && (pendingCount > 0 || retryableCount > 0) && (
+      {/* Resume / retry (issue #472). Always rendered when recipients remain
+          pending or failed (except future scheduled campaigns). */}
+      {broadcast.status !== 'scheduled' && (pendingCount > 0 || retryableCount > 0) && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4">
           <div className="text-sm">
             <p className="font-medium text-foreground">
-              {isStalled ? t('resumeStalledTitle') : t('resumeTitle')}
+              {deliveryInFlight
+                ? t('sendingBatchTitle')
+                : isStalled
+                  ? t('resumeStalledTitle')
+                  : t('resumeTitle')}
             </p>
             <p className="mt-0.5 text-muted-foreground">
-              {isStalled
-                ? t('resumeStalledHint', { count: pendingCount })
+              {pendingCount > 0
+                ? t('resumeStoppedAtHint', {
+                    processed: processedCount.toLocaleString(),
+                    total: totalCount.toLocaleString(),
+                    pending: pendingCount.toLocaleString(),
+                  })
                 : t('resumeHint', { count: retryableCount })}
             </p>
+            {rateLimitPaused && (
+              <p className="mt-1 text-xs text-amber-400">
+                {t('rateLimitAutoPaused')}
+              </p>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {pendingCount > 0 && (
+            {autoContinue && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setAutoContinue(false)}
+                className="border-amber-500/40 text-amber-300 hover:bg-amber-500/10"
+              >
+                <Pause className="h-3.5 w-3.5" />
+                {t('pauseAutoResume')}
+              </Button>
+            )}
+            {deliveryInFlight && canForceUnlock && pendingCount > 0 && (
               <Button
                 size="sm"
-                onClick={() => handleResume('pending')}
+                onClick={() =>
+                  handleResume('pending', {
+                    force: true,
+                    enableAutoContinue: pendingCount > 250,
+                  })
+                }
+                disabled={resumingScope !== null}
+              >
+                {resumingScope === 'pending' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Unlock className="h-3.5 w-3.5" />
+                )}
+                {t('unlockAndResume', { count: pendingCount })}
+              </Button>
+            )}
+            {!deliveryInFlight && pendingCount > 0 && (
+              <Button
+                size="sm"
+                onClick={() =>
+                  handleResume('pending', {
+                    enableAutoContinue: pendingCount > 250,
+                  })
+                }
                 disabled={resumingScope !== null}
               >
                 {resumingScope === 'pending' ? (
@@ -531,7 +657,7 @@ export default function BroadcastDetailPage() {
                 {t('resumePending', { count: pendingCount })}
               </Button>
             )}
-            {retryableCount > 0 && (
+            {!deliveryInFlight && retryableCount > 0 && (
               <Button
                 variant="outline"
                 size="sm"
@@ -545,6 +671,25 @@ export default function BroadcastDetailPage() {
                   <RotateCcw className="h-3.5 w-3.5" />
                 )}
                 {t('retryFailed', { count: retryableCount })}
+              </Button>
+            )}
+            {!deliveryInFlight && pendingCount > 0 && retryableCount > 0 && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() =>
+                  handleResume('all', {
+                    enableAutoContinue: unfinishedCount > 250,
+                  })
+                }
+                disabled={resumingScope !== null}
+              >
+                {resumingScope === 'all' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" />
+                )}
+                {t('resendAllUnfinished', { count: unfinishedCount })}
               </Button>
             )}
           </div>
@@ -598,6 +743,34 @@ export default function BroadcastDetailPage() {
       </div>
 
       <FunnelChart steps={funnelSteps} />
+
+      {failureSummary.length > 0 && (
+        <div className="rounded-xl border border-red-500/20 bg-red-500/5 p-4">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+            <div className="min-w-0 flex-1 space-y-2">
+              <p className="text-sm font-medium text-foreground">
+                {t('failureBreakdownTitle')}
+              </p>
+              {rateLimitFailCount > 0 && (
+                <p className="text-xs text-amber-300">
+                  {t('rateLimitExplanation', { count: rateLimitFailCount })}
+                </p>
+              )}
+              <ul className="space-y-1 text-xs text-muted-foreground">
+                {failureSummary.map((item) => (
+                  <li key={item.error} className="flex items-start gap-2">
+                    <span className="inline-flex shrink-0 items-center rounded bg-red-500/15 px-1.5 py-0.5 font-mono font-semibold text-red-300">
+                      {item.count.toLocaleString()}
+                    </span>
+                    <span className="break-words text-foreground/90">{item.error}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Recipients Table */}
       <div className="rounded-xl border border-border bg-card">
@@ -685,7 +858,7 @@ export default function BroadcastDetailPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filteredRecipients.map((recipient) => {
+                {filteredRecipients.slice(0, visibleCount).map((recipient) => {
                   const rStatus = getRecipientStatus(recipient.status);
                   return (
                     <TableRow key={recipient.id} className="border-border">
@@ -725,6 +898,20 @@ export default function BroadcastDetailPage() {
                 })}
               </TableBody>
             </Table>
+            {filteredRecipients.length > visibleCount && (
+              <div className="flex items-center justify-center border-t border-border p-3">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setVisibleCount((prev) => prev + 200)}
+                  className="border-border text-muted-foreground hover:bg-muted"
+                >
+                  {t('showMoreRecipients', {
+                    remaining: (filteredRecipients.length - visibleCount).toLocaleString(),
+                  })}
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </div>

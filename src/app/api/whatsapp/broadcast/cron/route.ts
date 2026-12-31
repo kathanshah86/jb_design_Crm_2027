@@ -28,6 +28,7 @@ export async function GET(request: Request) {
     const admin = supabaseAdmin();
     const summary = await dispatchDueBroadcasts(admin, {
       limit: 10,
+      continueSending: true,
       scheduleBackground: (task) => after(task),
     });
     return NextResponse.json({ ok: true, ...summary });
