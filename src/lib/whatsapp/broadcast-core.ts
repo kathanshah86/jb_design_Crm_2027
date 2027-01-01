@@ -26,8 +26,14 @@ import {
   isRecipientNotAllowedError,
 } from '@/lib/whatsapp/phone-utils';
 import { resolveTemplateRow } from '@/lib/whatsapp/template-body';
+import {
+  isPaymentIssueError,
+  isRateLimitError,
+} from '@/lib/whatsapp/broadcast-failure';
 import type { MessageTemplate } from '@/types';
 import { findOrCreateContact } from '@/lib/api/v1/contacts';
+
+export { isPaymentIssueError, isRateLimitError };
 
 /** Thrown by createBroadcast on a caller-visible failure; route maps it. */
 export class BroadcastError extends Error {
@@ -85,6 +91,7 @@ const DEFAULT_BATCH_DELAY_MS = 300;
 const DEFAULT_CONSECUTIVE_RATE_LIMIT_STOP = 3;
 const DEFAULT_WEBHOOK_CHECK_EVERY = 20;
 const DEFAULT_WEBHOOK_RATE_LIMIT_STOP = 5;
+const DEFAULT_WEBHOOK_PAYMENT_STOP = 3;
 
 export interface DeliverBroadcastOptions {
   /** Soft wall-clock budget so server passes exit cleanly before Vercel timeout. */
@@ -93,7 +100,7 @@ export interface DeliverBroadcastOptions {
   concurrency?: number;
   /** Pause between micro-batches (ms). */
   batchDelayMs?: number;
-  /** Check DB for async webhook 130429 failures every N recipients (0 disables). */
+  /** Check DB for async webhook 130429 / 131042 failures every N recipients (0 disables). */
   checkWebhookRateLimitEvery?: number;
   /** Pause if Meta returns this many consecutive/webhook rate-limit errors. */
   rateLimitStopThreshold?: number;
@@ -104,46 +111,40 @@ export interface DeliverBroadcastResult {
   attempted: number;
   sent: number;
   failed: number;
-  stoppedReason: 'completed' | 'time_budget' | 'rate_limit';
-}
-
-/** True when Meta rejected the message due to throughput or 24h tier limits (130429 / 429). */
-export function isRateLimitError(message: string | null | undefined): boolean {
-  if (!message) return false;
-  const lower = message.toLowerCase();
-  return (
-    lower.includes('130429') ||
-    lower.includes('80007') ||
-    lower.includes('rate limit') ||
-    lower.includes('too many messages')
-  );
+  stoppedReason: 'completed' | 'time_budget' | 'rate_limit' | 'payment_issue';
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function hasRecentWebhookRateLimit(
+async function detectWebhookAccountStop(
   db: SupabaseClient,
   broadcastId: string,
   sinceIso: string,
-  threshold: number,
-): Promise<boolean> {
+  rateLimitThreshold: number,
+  paymentThreshold: number,
+): Promise<'rate_limit' | 'payment_issue' | null> {
   try {
     const query = db
       .from('broadcast_recipients')
       .select('error_message, sent_at')
       .eq('broadcast_id', broadcastId)
       .eq('status', 'failed');
-    if (typeof query.gte !== 'function') return false;
+    if (typeof query.gte !== 'function') return null;
     const { data } = await query.gte('sent_at', sinceIso).limit(50);
-    if (!Array.isArray(data)) return false;
-    const rateLimitedCount = data.filter((row: { error_message?: string | null }) =>
-      isRateLimitError(row?.error_message),
-    ).length;
-    return rateLimitedCount >= threshold;
+    if (!Array.isArray(data)) return null;
+    let rateLimitedCount = 0;
+    let paymentIssueCount = 0;
+    for (const row of data as Array<{ error_message?: string | null }>) {
+      if (isPaymentIssueError(row?.error_message)) paymentIssueCount += 1;
+      else if (isRateLimitError(row?.error_message)) rateLimitedCount += 1;
+    }
+    if (paymentIssueCount >= paymentThreshold) return 'payment_issue';
+    if (rateLimitedCount >= rateLimitThreshold) return 'rate_limit';
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -351,12 +352,13 @@ export async function deliverBroadcast(
   let sent = 0;
   let failed = 0;
   let consecutiveRateLimits = 0;
+  let consecutivePaymentIssues = 0;
   let sinceLastWebhookCheck = 0;
   let stoppedReason: DeliverBroadcastResult['stoppedReason'] = 'completed';
 
   const sendOne = async (
     recipient: PlannedRecipient,
-  ): Promise<{ ok: boolean; rateLimited: boolean }> => {
+  ): Promise<{ ok: boolean; rateLimited: boolean; paymentIssue: boolean }> => {
     const variants = phoneVariants(recipient.phone);
     let sentMessageId: string | null = null;
     let lastError: string | null = null;
@@ -396,7 +398,7 @@ export async function deliverBroadcast(
           error_message: null,
         })
         .eq('id', recipient.recipientRowId);
-      return { ok: true, rateLimited: false };
+      return { ok: true, rateLimited: false, paymentIssue: false };
     }
 
     await db
@@ -406,7 +408,11 @@ export async function deliverBroadcast(
         error_message: lastError || 'Unknown error',
       })
       .eq('id', recipient.recipientRowId);
-    return { ok: false, rateLimited: isRateLimitError(lastError) };
+    return {
+      ok: false,
+      rateLimited: isRateLimitError(lastError),
+      paymentIssue: isPaymentIssueError(lastError),
+    };
   };
 
   for (let i = 0; i < plan.planned.length; i += concurrency) {
@@ -420,14 +426,15 @@ export async function deliverBroadcast(
       sinceLastWebhookCheck >= checkWebhookEvery
     ) {
       sinceLastWebhookCheck = 0;
-      const webhookLimited = await hasRecentWebhookRateLimit(
+      const webhookStop = await detectWebhookAccountStop(
         db,
         plan.broadcastId,
         startedAtIso,
         webhookStopThreshold,
+        DEFAULT_WEBHOOK_PAYMENT_STOP,
       );
-      if (webhookLimited) {
-        stoppedReason = 'rate_limit';
+      if (webhookStop) {
+        stoppedReason = webhookStop;
         break;
       }
     }
@@ -441,14 +448,21 @@ export async function deliverBroadcast(
       if (outcome.ok) {
         sent += 1;
         consecutiveRateLimits = 0;
+        consecutivePaymentIssues = 0;
       } else {
         failed += 1;
-        if (outcome.rateLimited) {
+        if (outcome.paymentIssue) {
+          consecutivePaymentIssues += 1;
+        } else if (outcome.rateLimited) {
           consecutiveRateLimits += 1;
         }
       }
     }
 
+    if (consecutivePaymentIssues >= DEFAULT_CONSECUTIVE_RATE_LIMIT_STOP) {
+      stoppedReason = 'payment_issue';
+      break;
+    }
     if (consecutiveRateLimits >= DEFAULT_CONSECUTIVE_RATE_LIMIT_STOP) {
       stoppedReason = 'rate_limit';
       break;

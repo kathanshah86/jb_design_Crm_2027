@@ -68,6 +68,10 @@ export async function POST(
       ? body.scope
       : 'pending';
     const force = body?.force === true;
+    const afterId =
+      typeof body?.afterId === 'string' && body.afterId.trim()
+        ? body.afterId.trim()
+        : null;
 
     // Claim BEFORE planning. Two clicks on Resume, or a click while an
     // earlier pass is still running, would otherwise both build a plan
@@ -92,12 +96,8 @@ export async function POST(
     }
     claimedId = id;
 
-    const { plan, remaining, unsendable } = await planBroadcastResume(
-      supabase,
-      accountId,
-      id,
-      scope
-    );
+    const { plan, remaining, unsendable, skippedNonRetryable, nextCursorId } =
+      await planBroadcastResume(supabase, accountId, id, scope, { afterId });
 
     await markBroadcastSending(supabase, id);
     claimedId = null; // ownership passes to the after() block
@@ -127,11 +127,14 @@ export async function POST(
         broadcast_id: id,
         scope,
         resuming: plan.planned.length,
-        // > 0 when the backlog exceeded one pass's cap; the UI offers
-        // Resume again rather than silently dropping them.
+        // > 0 when the backlog exceeded one pass's cap; the UI auto-continues
+        // or offers Resume again rather than silently dropping them.
         remaining,
         // Recipients stamped failed up front for want of a phone number.
         unsendable,
+        // Permanent recipient/parameter failures excluded from retry.
+        skipped_non_retryable: skippedNonRetryable,
+        next_cursor_id: nextCursorId,
       },
       { status: 202 }
     );

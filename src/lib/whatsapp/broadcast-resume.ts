@@ -20,9 +20,15 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 import {
   BroadcastError,
-  isRateLimitError,
   type BroadcastPlan,
 } from '@/lib/whatsapp/broadcast-core';
+import {
+  classifyBroadcastFailure,
+  isPaymentIssueError,
+  isRateLimitError,
+  isRetryableFailure,
+  type BroadcastFailureCategory,
+} from '@/lib/whatsapp/broadcast-failure';
 import { DELIVERY_LOCK_STALE_MS } from '@/lib/whatsapp/broadcast-delivery-lease';
 import { chunk } from '@/lib/supabase/paged-query';
 import { decrypt } from '@/lib/whatsapp/encryption';
@@ -57,7 +63,10 @@ export const DELIVERY_FORCE_STALE_MS = 6 * 60 * 1000;
 export interface BroadcastFailureGroup {
   error: string;
   count: number;
+  category: BroadcastFailureCategory;
+  retryable: boolean;
   isRateLimit: boolean;
+  isPaymentIssue: boolean;
 }
 
 /** Group failed recipient error messages by exact text, largest group first. */
@@ -71,11 +80,17 @@ export function summarizeBroadcastFailures(
     counts.set(msg, (counts.get(msg) ?? 0) + 1);
   }
   return Array.from(counts.entries())
-    .map(([error, count]) => ({
-      error,
-      count,
-      isRateLimit: isRateLimitError(error),
-    }))
+    .map(([error, count]) => {
+      const classified = classifyBroadcastFailure(error);
+      return {
+        error,
+        count,
+        category: classified.category,
+        retryable: classified.retryable,
+        isRateLimit: isRateLimitError(error),
+        isPaymentIssue: isPaymentIssueError(error),
+      };
+    })
     .sort((a, b) => b.count - a.count || a.error.localeCompare(b.error));
 }
 
@@ -138,7 +153,7 @@ export async function releaseBroadcastDelivery(
 
 export interface ResumePlan {
   plan: BroadcastPlan;
-  /** In-scope recipients left over after the per-request cap. */
+  /** In-scope retryable recipients left over after the per-request cap. */
   remaining: number;
   /**
    * In-scope rows that can never send because their contact has no
@@ -146,10 +161,19 @@ export interface ResumePlan {
    * they stop blocking the broadcast's terminal status.
    */
   unsendable: number;
+  /**
+   * Permanent failures (missing parameters, undeliverable numbers, invalid phone)
+   * excluded from retry so they are never sent again.
+   */
+  skippedNonRetryable: number;
+  /** Last planned recipient id when `remaining > 0`, for multi-chunk cursor continuation. */
+  nextCursorId: string | null;
 }
 
 interface RecipientRow {
   id: string;
+  status?: string | null;
+  error_message?: string | null;
   template_params: unknown;
   contact: { phone?: string | null } | { phone?: string | null }[] | null;
 }
@@ -175,7 +199,8 @@ export async function planBroadcastResume(
   db: SupabaseClient,
   accountId: string,
   broadcastId: string,
-  scope: ResumeScope
+  scope: ResumeScope,
+  options: { afterId?: string | null } = {},
 ): Promise<ResumePlan> {
   const { data: broadcast, error: bcError } = await db
     .from('broadcasts')
@@ -193,6 +218,8 @@ export async function planBroadcastResume(
   const unsendable: string[] = [];
   let inScopeCount: number | null = null;
   let scanned = 0;
+  let skippedNonRetryable = 0;
+  const afterId = options.afterId?.trim() || null;
 
   for (
     let page = 0;
@@ -200,20 +227,24 @@ export async function planBroadcastResume(
     page++
   ) {
     const from = page * RESUME_MAX_PER_REQUEST;
+    let recQuery = db
+      .from('broadcast_recipients')
+      .select('id, status, error_message, template_params, contact:contacts(phone)', { count: 'exact' })
+      .eq('broadcast_id', broadcastId)
+      .in('status', statuses)
+      // Deterministic id order across pages so keyset `afterId` cursoring
+      // never skips or duplicates recipients across multi-chunk passes.
+      .order('id', { ascending: true });
+
+    if (afterId) {
+      recQuery = recQuery.gt('id', afterId);
+    }
+
     const {
       data: rawRows,
       count,
       error: recError,
-    } = await db
-      .from('broadcast_recipients')
-      .select('id, template_params, contact:contacts(phone)', { count: 'exact' })
-      .eq('broadcast_id', broadcastId)
-      .in('status', statuses)
-      // Oldest first, so repeated capped passes chew through the backlog
-      // in a stable order instead of re-picking the same slice.
-      .order('created_at', { ascending: true })
-      .order('id', { ascending: true })
-      .range(from, from + RESUME_MAX_PER_REQUEST - 1);
+    } = await recQuery.range(from, from + RESUME_MAX_PER_REQUEST - 1);
 
     if (recError) {
       console.error('[broadcast-resume] recipient load failed:', recError.message);
@@ -224,10 +255,13 @@ export async function planBroadcastResume(
     if (page === 0) inScopeCount = count ?? null;
     scanned += rows.length;
 
-    // A recipient whose contact has no usable phone can never send. Stamp
-    // it failed now: leaving it 'pending' would keep the broadcast in
-    // 'sending' forever, which is the very symptom being fixed.
+    // Exclude permanent recipient/parameter failures so they are never retried,
+    // and stamp contacts missing usable phone numbers so they stop blocking.
     for (const row of rows) {
+      if (row.status === 'failed' && !isRetryableFailure(row.error_message)) {
+        skippedNonRetryable += 1;
+        continue;
+      }
       const sanitized = sanitizePhoneForMeta(contactPhone(row) ?? '');
       if (isValidE164(sanitized)) sendable.push(row);
       else unsendable.push(row.id);
@@ -249,12 +283,16 @@ export async function planBroadcastResume(
   const slice = sendable.slice(0, RESUME_MAX_PER_REQUEST);
   const unloaded = Math.max(0, (inScopeCount ?? scanned) - scanned);
   const remaining = sendable.length - slice.length + unloaded;
+  const nextCursorId =
+    remaining > 0 && slice.length > 0 ? slice[slice.length - 1].id : null;
 
   if (slice.length === 0 && remaining === 0) {
     throw new BroadcastError(
       'nothing_to_resume',
       scope === 'failed'
-        ? 'This broadcast has no failed recipients to retry'
+        ? skippedNonRetryable > 0
+          ? 'No retryable failed recipients remain — permanent failures (undeliverable or missing parameter) were removed from retry.'
+          : 'This broadcast has no failed recipients to retry'
         : 'This broadcast has no recipients left to send',
       400
     );
@@ -314,7 +352,13 @@ export async function planBroadcastResume(
     rejected: 0,
   };
 
-  return { plan, remaining, unsendable: unsendable.length };
+  return {
+    plan,
+    remaining,
+    unsendable: unsendable.length,
+    skippedNonRetryable,
+    nextCursorId,
+  };
 }
 
 /**

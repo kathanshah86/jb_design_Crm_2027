@@ -5,6 +5,7 @@ import {
   BroadcastError,
   deliverBroadcast,
   finalizeBroadcastStatus,
+  isPaymentIssueError,
   isRateLimitError,
 } from '@/lib/whatsapp/broadcast-core';
 import {
@@ -96,10 +97,13 @@ async function hasRecentRateLimitPause(
     .gte('sent_at', cutoff)
     .limit(20);
   if (error || !Array.isArray(data)) return false;
-  const rateLimited = data.filter((row: { error_message?: string | null }) =>
-    isRateLimitError(row?.error_message),
-  ).length;
-  return rateLimited >= 5;
+  let rateLimited = 0;
+  let paymentIssue = 0;
+  for (const row of data as Array<{ error_message?: string | null }>) {
+    if (isPaymentIssueError(row?.error_message)) paymentIssue += 1;
+    else if (isRateLimitError(row?.error_message)) rateLimited += 1;
+  }
+  return rateLimited >= 5 || paymentIssue >= 3;
 }
 
 /**

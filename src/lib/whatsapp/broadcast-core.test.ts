@@ -420,4 +420,63 @@ describe('deliverBroadcast safeguards', () => {
     expect(updatedIds).toEqual(['r1', 'r2', 'r3']);
     spy.mockRestore();
   });
+
+  it('circuit-breaks cleanly on consecutive 131042 Business eligibility payment errors', async () => {
+    const spy = vi
+      .spyOn(metaApi, 'sendTemplateMessage')
+      .mockRejectedValue(
+        new Error(
+          '[131042] Business eligibility payment issue: Message failed to send because there were one or more errors related to your payment method.',
+        ),
+      );
+    const updatedIds: string[] = [];
+    const recipientDb = {
+      from(table: string) {
+        let eqStatus: string | null = null;
+        const b: Record<string, unknown> = {
+          select: () => b,
+          eq: (col: string, val: unknown) => {
+            if (col === 'status') eqStatus = val as string;
+            if (table === 'broadcast_recipients' && col === 'id') {
+              updatedIds.push(String(val));
+            }
+            return b;
+          },
+          update: () => b,
+          then: (resolve: (r: { count: number; error: null }) => unknown) =>
+            resolve({ count: eqStatus === 'pending' ? 1 : 3, error: null }),
+        };
+        return b;
+      },
+    } as unknown as SupabaseClient;
+
+    const result = await deliverBroadcast(
+      recipientDb,
+      {
+        broadcastId: 'b-pay',
+        templateName: 'promo',
+        templateLanguage: 'en_US',
+        phoneNumberId: 'pn-1',
+        accessToken: 'tok',
+        templateRow: null,
+        rejected: 0,
+        planned: [
+          { recipientRowId: 'r1', phone: '919999999901', params: [] },
+          { recipientRowId: 'r2', phone: '919999999902', params: [] },
+          { recipientRowId: 'r3', phone: '919999999903', params: [] },
+          { recipientRowId: 'r4', phone: '919999999904', params: [] },
+        ],
+      },
+      {
+        concurrency: 1,
+        batchDelayMs: 0,
+        checkWebhookRateLimitEvery: 0,
+      },
+    );
+
+    expect(result.stoppedReason).toBe('payment_issue');
+    expect(result.attempted).toBe(3);
+    expect(updatedIds).toEqual(['r1', 'r2', 'r3']);
+    spy.mockRestore();
+  });
 });

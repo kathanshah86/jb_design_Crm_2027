@@ -135,8 +135,22 @@ describe('summarizeBroadcastFailures', () => {
         { status: 'failed', error_message: '[130429] Rate limit hit' },
       ]),
     ).toEqual([
-      { error: '[130429] Rate limit hit', count: 2, isRateLimit: true },
-      { error: '[131026] Message Undeliverable', count: 1, isRateLimit: false },
+      {
+        error: '[130429] Rate limit hit',
+        count: 2,
+        category: 'rate_limit',
+        retryable: true,
+        isRateLimit: true,
+        isPaymentIssue: false,
+      },
+      {
+        error: '[131026] Message Undeliverable',
+        count: 1,
+        category: 'undeliverable',
+        retryable: false,
+        isRateLimit: false,
+        isPaymentIssue: false,
+      },
     ]);
   });
 });
@@ -174,9 +188,14 @@ function planDb(fx: PlanFixture, writes: PlanWrites = {}): SupabaseClient {
   return {
     from(table: string) {
       let range: [number, number] | null = null;
+      let gtId: string | null = null;
       const b: Record<string, unknown> = {
         select: () => b,
         eq: () => b,
+        gt: (_col: string, val: string) => {
+          gtId = val;
+          return b;
+        },
         order: () => b,
         range: (from: number, to: number) => {
           range = [from, to];
@@ -207,7 +226,10 @@ function planDb(fx: PlanFixture, writes: PlanWrites = {}): SupabaseClient {
           resolve: (r: { data: unknown[]; count?: number; error: null }) => unknown,
         ) => {
           if (table === 'broadcast_recipients') {
-            const all = fx.recipients ?? [];
+            const rawAll = fx.recipients ?? [];
+            const all = gtId
+              ? rawAll.filter((r) => String(r.id) > gtId!)
+              : rawAll;
             return resolve({
               data: range ? all.slice(range[0], range[1] + 1) : all,
               count: fx.recipientCount ?? all.length,
@@ -518,6 +540,85 @@ describe('planBroadcastResume', () => {
         'failed',
       ),
     ).rejects.toBeInstanceOf(BroadcastError);
+  });
+
+  it('only retries payment/CRM/rate-limit errors and excludes missing parameter and undeliverable errors', async () => {
+    const rows = [
+      {
+        ...recipient('r1', '+15551234567'),
+        status: 'failed',
+        error_message:
+          '[131042] Business eligibility payment issue: Message failed to send because there were one or more errors related to your payment method.',
+      },
+      {
+        ...recipient('r2', '+15551234568'),
+        status: 'failed',
+        error_message: '[131026] Message undeliverable: Message Undeliverable.',
+      },
+      {
+        ...recipient('r3', '+15551234569'),
+        status: 'failed',
+        error_message: '(#131008) Required parameter is missing',
+      },
+      {
+        ...recipient('r4', '+15551234570'),
+        status: 'failed',
+        error_message: 'API request failed',
+      },
+    ];
+    const { plan, skippedNonRetryable } = await planBroadcastResume(
+      planDb({ broadcast: BROADCAST, config: CONFIG, recipients: rows }),
+      'acct-1',
+      'bc-1',
+      'failed',
+    );
+    expect(plan.planned.map((p) => p.recipientRowId)).toEqual(['r1', 'r4']);
+    expect(skippedNonRetryable).toBe(2);
+
+    // When only permanent failures exist, refuses with clear message.
+    await expect(
+      planBroadcastResume(
+        planDb({
+          broadcast: BROADCAST,
+          config: CONFIG,
+          recipients: [rows[1], rows[2]],
+        }),
+        'acct-1',
+        'bc-1',
+        'failed',
+      ),
+    ).rejects.toMatchObject({ code: 'nothing_to_resume' });
+  });
+
+  it('uses keyset afterId cursoring cleanly across multi-chunk retries', async () => {
+    const many = Array.from({ length: RESUME_MAX_PER_REQUEST + 3 }, (_, i) => ({
+      ...recipient(`r${String(i).padStart(4, '0')}`, '+1555000' + String(i).padStart(4, '0')),
+      status: 'failed',
+      error_message: '[131042] Business eligibility payment issue',
+    }));
+
+    const first = await planBroadcastResume(
+      planDb({ broadcast: BROADCAST, config: CONFIG, recipients: many }),
+      'acct-1',
+      'bc-1',
+      'failed',
+    );
+    expect(first.plan.planned).toHaveLength(RESUME_MAX_PER_REQUEST);
+    expect(first.remaining).toBe(3);
+    expect(first.nextCursorId).toBe(
+      `r${String(RESUME_MAX_PER_REQUEST - 1).padStart(4, '0')}`,
+    );
+
+    const second = await planBroadcastResume(
+      planDb({ broadcast: BROADCAST, config: CONFIG, recipients: many }),
+      'acct-1',
+      'bc-1',
+      'failed',
+      { afterId: first.nextCursorId },
+    );
+    expect(second.plan.planned).toHaveLength(3);
+    expect(second.remaining).toBe(0);
+    expect(second.nextCursorId).toBeNull();
   });
 
   it('resolves the template row for header + button components', async () => {

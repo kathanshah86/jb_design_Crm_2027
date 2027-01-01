@@ -46,6 +46,12 @@ import {
   getRecipientStatus,
 } from '@/lib/broadcast-status';
 import { isBroadcastDeliveryInFlight } from '@/lib/whatsapp/broadcast-delivery-lease';
+import {
+  classifyBroadcastFailure,
+  isPaymentIssueError,
+  isRateLimitError,
+  isRetryableFailure,
+} from '@/lib/whatsapp/broadcast-failure';
 import { summarizeBroadcastFailures } from '@/lib/whatsapp/broadcast-resume';
 import { useTranslations } from 'next-intl';
 
@@ -173,9 +179,15 @@ export default function BroadcastDetailPage() {
     'pending' | 'failed' | 'all' | null
   >(null);
   const [autoContinue, setAutoContinue] = useState(false);
-  const [rateLimitPaused, setRateLimitPaused] = useState(false);
+  const [accountPausedReason, setAccountPausedReason] = useState<
+    'rate_limit' | 'payment_issue' | null
+  >(null);
   const [visibleCount, setVisibleCount] = useState(200);
-  const baselineRateLimitRef = useRef<number | null>(null);
+  const autoRunRef = useRef<{
+    scope: 'pending' | 'failed' | 'all';
+    nextCursorId: string | null;
+    startedAtMs: number;
+  } | null>(null);
 
   const fetchData = useCallback(async () => {
     try {
@@ -268,6 +280,34 @@ export default function BroadcastDetailPage() {
         .reduce((sum, g) => sum + g.count, 0),
     [failureSummary],
   );
+  const paymentIssueFailCount = useMemo(
+    () =>
+      failureSummary
+        .filter((g) => g.isPaymentIssue)
+        .reduce((sum, g) => sum + g.count, 0),
+    [failureSummary],
+  );
+  const retryableCount = useMemo(
+    () =>
+      recipients.filter(
+        (r) => r.status === 'failed' && isRetryableFailure(r.error_message),
+      ).length,
+    [recipients],
+  );
+  const nonRetryableFailStats = useMemo(() => {
+    let total = 0;
+    let missingParam = 0;
+    let undeliverable = 0;
+    for (const r of recipients) {
+      if (r.status !== 'failed') continue;
+      const c = classifyBroadcastFailure(r.error_message);
+      if (c.retryable) continue;
+      total += 1;
+      if (c.category === 'missing_parameter') missingParam += 1;
+      else undeliverable += 1;
+    }
+    return { total, missingParam, undeliverable };
+  }, [recipients]);
 
   useEffect(() => {
     setVisibleCount(200);
@@ -309,24 +349,39 @@ export default function BroadcastDetailPage() {
   const handleResume = useCallback(
     async (
       scope: 'pending' | 'failed' | 'all',
-      options: { force?: boolean; enableAutoContinue?: boolean } = {},
+      options: {
+        force?: boolean;
+        enableAutoContinue?: boolean;
+        afterId?: string | null;
+      } = {},
     ) => {
       setResumingScope(scope);
-      setRateLimitPaused(false);
+      if (!options.afterId) {
+        setAccountPausedReason(null);
+      }
       if (options.enableAutoContinue) {
-        baselineRateLimitRef.current = rateLimitFailCount;
+        autoRunRef.current = {
+          scope,
+          nextCursorId: null,
+          startedAtMs: Date.now(),
+        };
         setAutoContinue(true);
       }
       try {
         const res = await fetch(`/api/whatsapp/broadcast/${broadcastId}/resume`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ scope, force: options.force === true }),
+          body: JSON.stringify({
+            scope,
+            force: options.force === true,
+            ...(options.afterId ? { afterId: options.afterId } : {}),
+          }),
         });
         const payload = await res.json().catch(() => ({}));
 
         if (!res.ok) {
-          if (options.enableAutoContinue) setAutoContinue(false);
+          autoRunRef.current = null;
+          setAutoContinue(false);
           toast.error(
             t('toastResumeFailed', {
               error: payload?.error || `HTTP ${res.status}`,
@@ -335,19 +390,49 @@ export default function BroadcastDetailPage() {
           return;
         }
 
-        toast.success(
-          payload.remaining > 0
-            ? t('toastResumeStartedCapped', {
-                count: payload.resuming,
-                remaining: payload.remaining,
-              })
-            : t('toastResumeStarted', { count: payload.resuming }),
-        );
+        const nextCursorId =
+          typeof payload.next_cursor_id === 'string' && payload.next_cursor_id
+            ? payload.next_cursor_id
+            : null;
+        if (autoRunRef.current && (options.enableAutoContinue || options.afterId)) {
+          autoRunRef.current = {
+            ...autoRunRef.current,
+            nextCursorId,
+          };
+          if (!nextCursorId) {
+            setAutoContinue(false);
+          }
+        }
+
+        if (payload.skipped_non_retryable > 0) {
+          toast.success(
+            payload.remaining > 0
+              ? t('toastResumeStartedWithRemovedCapped', {
+                  count: payload.resuming,
+                  remaining: payload.remaining,
+                  removed: payload.skipped_non_retryable,
+                })
+              : t('toastResumeStartedWithRemoved', {
+                  count: payload.resuming,
+                  removed: payload.skipped_non_retryable,
+                }),
+          );
+        } else {
+          toast.success(
+            payload.remaining > 0
+              ? t('toastResumeStartedCapped', {
+                  count: payload.resuming,
+                  remaining: payload.remaining,
+                })
+              : t('toastResumeStarted', { count: payload.resuming }),
+          );
+        }
         // Delivery runs server-side after the 202, so the counts here are
         // a snapshot — reload to pick up the first of it.
         await fetchData();
       } catch (err) {
-        if (options.enableAutoContinue) setAutoContinue(false);
+        autoRunRef.current = null;
+        setAutoContinue(false);
         toast.error(
           t('toastResumeFailed', {
             error: err instanceof Error ? err.message : t('unknownError'),
@@ -357,7 +442,7 @@ export default function BroadcastDetailPage() {
         setResumingScope(null);
       }
     },
-    [broadcastId, fetchData, rateLimitFailCount, t],
+    [broadcastId, fetchData, t],
   );
 
   async function handleDelete() {
@@ -387,22 +472,47 @@ export default function BroadcastDetailPage() {
 
   useEffect(() => {
     if (!autoContinue || !broadcast || broadcast.status === 'scheduled') return;
-    if (
-      baselineRateLimitRef.current !== null &&
-      rateLimitFailCount > baselineRateLimitRef.current
-    ) {
+    const activeRun = autoRunRef.current;
+    if (!activeRun) {
       setAutoContinue(false);
-      setRateLimitPaused(true);
+      return;
+    }
+
+    let recentRateFails = 0;
+    let recentPaymentFails = 0;
+    for (const r of recipients) {
+      if (r.status !== 'failed' || !r.sent_at) continue;
+      const sentMs = Date.parse(r.sent_at);
+      if (!Number.isFinite(sentMs) || sentMs < activeRun.startedAtMs) continue;
+      if (isPaymentIssueError(r.error_message)) recentPaymentFails += 1;
+      else if (isRateLimitError(r.error_message)) recentRateFails += 1;
+    }
+
+    if (recentPaymentFails >= 3) {
+      autoRunRef.current = null;
+      setAutoContinue(false);
+      setAccountPausedReason('payment_issue');
+      toast.error(t('paymentIssueAutoPaused'));
+      return;
+    }
+    if (recentRateFails >= 5) {
+      autoRunRef.current = null;
+      setAutoContinue(false);
+      setAccountPausedReason('rate_limit');
       toast.error(t('rateLimitAutoPaused'));
       return;
     }
-    if (pendingCount === 0) {
-      setAutoContinue(false);
-      return;
-    }
+
     if (!deliveryInFlight && resumingScope === null) {
+      if (!activeRun.nextCursorId) {
+        autoRunRef.current = null;
+        setAutoContinue(false);
+        return;
+      }
+      const nextCursor = activeRun.nextCursorId;
+      const nextScope = activeRun.scope;
       const timer = setTimeout(() => {
-        void handleResume('pending');
+        void handleResume(nextScope, { afterId: nextCursor });
       }, 2000);
       return () => clearTimeout(timer);
     }
@@ -411,8 +521,7 @@ export default function BroadcastDetailPage() {
     broadcast,
     deliveryInFlight,
     handleResume,
-    pendingCount,
-    rateLimitFailCount,
+    recipients,
     resumingScope,
     t,
   ]);
@@ -438,7 +547,6 @@ export default function BroadcastDetailPage() {
 
   const status = getBroadcastStatus(broadcast.status);
 
-  const retryableCount = recipients.filter((r) => r.status === 'failed').length;
   const unfinishedCount = pendingCount + retryableCount;
   const totalCount = recipients.length || broadcast.total_recipients;
   const processedCount = Math.max(0, totalCount - pendingCount);
@@ -602,9 +710,23 @@ export default function BroadcastDetailPage() {
                   })
                 : t('resumeHint', { count: retryableCount })}
             </p>
-            {rateLimitPaused && (
+            {nonRetryableFailStats.total > 0 && (
+              <p className="mt-1 text-xs text-muted-foreground">
+                {t('nonRetryableRemovedHint', {
+                  count: nonRetryableFailStats.total.toLocaleString(),
+                  undeliverable: nonRetryableFailStats.undeliverable.toLocaleString(),
+                  missingParam: nonRetryableFailStats.missingParam.toLocaleString(),
+                })}
+              </p>
+            )}
+            {accountPausedReason === 'rate_limit' && (
               <p className="mt-1 text-xs text-amber-400">
                 {t('rateLimitAutoPaused')}
+              </p>
+            )}
+            {accountPausedReason === 'payment_issue' && (
+              <p className="mt-1 text-xs text-amber-400">
+                {t('paymentIssueAutoPaused')}
               </p>
             )}
           </div>
@@ -613,7 +735,10 @@ export default function BroadcastDetailPage() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => setAutoContinue(false)}
+                onClick={() => {
+                  autoRunRef.current = null;
+                  setAutoContinue(false);
+                }}
                 className="border-amber-500/40 text-amber-300 hover:bg-amber-500/10"
               >
                 <Pause className="h-3.5 w-3.5" />
@@ -661,7 +786,11 @@ export default function BroadcastDetailPage() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => handleResume('failed')}
+                onClick={() =>
+                  handleResume('failed', {
+                    enableAutoContinue: true,
+                  })
+                }
                 disabled={resumingScope !== null}
                 className="border-border text-muted-foreground hover:bg-muted"
               >
@@ -679,7 +808,7 @@ export default function BroadcastDetailPage() {
                 size="sm"
                 onClick={() =>
                   handleResume('all', {
-                    enableAutoContinue: unfinishedCount > 250,
+                    enableAutoContinue: true,
                   })
                 }
                 disabled={resumingScope !== null}
@@ -752,9 +881,27 @@ export default function BroadcastDetailPage() {
               <p className="text-sm font-medium text-foreground">
                 {t('failureBreakdownTitle')}
               </p>
+              {paymentIssueFailCount > 0 && (
+                <p className="text-xs text-amber-300">
+                  {t('paymentIssueExplanation', {
+                    count: paymentIssueFailCount.toLocaleString(),
+                  })}
+                </p>
+              )}
               {rateLimitFailCount > 0 && (
                 <p className="text-xs text-amber-300">
-                  {t('rateLimitExplanation', { count: rateLimitFailCount })}
+                  {t('rateLimitExplanation', {
+                    count: rateLimitFailCount.toLocaleString(),
+                  })}
+                </p>
+              )}
+              {nonRetryableFailStats.total > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  {t('nonRetryableRemovedHint', {
+                    count: nonRetryableFailStats.total.toLocaleString(),
+                    undeliverable: nonRetryableFailStats.undeliverable.toLocaleString(),
+                    missingParam: nonRetryableFailStats.missingParam.toLocaleString(),
+                  })}
                 </p>
               )}
               <ul className="space-y-1 text-xs text-muted-foreground">
@@ -764,6 +911,15 @@ export default function BroadcastDetailPage() {
                       {item.count.toLocaleString()}
                     </span>
                     <span className="break-words text-foreground/90">{item.error}</span>
+                    <span
+                      className={`ml-auto shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        item.retryable
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : 'bg-muted text-muted-foreground'
+                      }`}
+                    >
+                      {item.retryable ? t('retryableBadge') : t('removedFromRetryBadge')}
+                    </span>
                   </li>
                 ))}
               </ul>
